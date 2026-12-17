@@ -3,10 +3,10 @@
 # -Arch qwen35: Qwen3.5 hybrid engine (.asmbin v3: Gated DeltaNet + gated attention), Qwen3.5-0.8B
 #   -> build\llm-serv-qwen35.exe, build\llm-serv-Qwen3.5-0_8B.exe
 param(
-    [ValidateSet("qwen3", "qwen35")]
-    [string]$Arch = "qwen3",
     [string]$Model = "",
     [string]$OutName = "",
+    [ValidateSet("qwen3", "qwen35")]
+    [string]$Arch = "qwen3",
     [switch]$BaseOnly,
     [switch]$Install,
     [string]$InstallDir = ""
