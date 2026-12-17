@@ -6,7 +6,19 @@
 %include "constants.inc"
 
 ; Additional Linux x86-64 syscalls not in Phase 1 constants.inc
+%define SYS_getpid          39
+%define SYS_fsync           74
+%define SYS_fchmod          91
 %define SYS_mkdir           83
+%define SYS_newfstatat      262
+%define SYS_unlinkat        263
+%define SYS_renameat        264
+
+%define O_PATH_DIRECTORY    0x210000        ; O_PATH | O_DIRECTORY
+%define O_WRONLY_CREAT_EXCL 0xC1            ; O_WRONLY | O_CREAT | O_EXCL
+%define EEXIST              17
+%define CKPT_PATH_MAX       4096
+%define STAT_ST_MODE        24
 
 ; SGEMM flags
 %define SGEMM_BETA_ZERO     0
@@ -33,6 +45,26 @@
 %define CHDR_RMS_EPS        48              ; f32
 %define CHDR_ROPE_THETA     52              ; f32
 
+; Optional section after the v1 weights: header, then FP32 AdamW m and v.
+%define CKST_MAGIC          0x534E5254      ; "TRNS"
+%define CKST_VERSION        2
+%define CKST_HDR_SIZE       96
+%define CST_MAGIC           0               ; u32
+%define CST_VERSION         4               ; u32
+%define CST_DATA_SIZE       8               ; u64
+%define CST_DATA_HASH       16              ; u64 (FNV-1a of raw corpus)
+%define CST_RNG             24              ; u64
+%define CST_B1_POW          32              ; f64
+%define CST_B2_POW          40              ; f64
+%define CST_STEPS           48              ; u64 (planned total, not remaining steps)
+%define CST_WARMUP          56              ; u64
+%define CST_BATCH           64              ; u64
+%define CST_THREADS         72              ; u32 (actual pool size)
+%define CST_GRAD_CLIP       76              ; f32
+%define CST_LR_MAX          80              ; f32
+%define CST_WD              84              ; f32
+%define CST_COMPLETED       88              ; u64 (must match CHDR_STEP)
+
 ; ============================================================================
 ; Global Training Context Struct (g_trn in .bss, 64-byte aligned)
 ; ============================================================================
@@ -56,7 +88,7 @@
 %define TRN_WD              108             ; f32
 %define TRN_STEPS           112             ; u64
 %define TRN_WARMUP          120             ; u64
-%define TRN_CUR_STEP        128             ; u64 (0-indexed)
+%define TRN_CUR_STEP        128             ; u64 (completed optimizer updates)
 %define TRN_SAMPLE_ONLY     136             ; u64 (0=train, 1=sample-only)
 
 ; Parameter arena & optimizer state
@@ -138,8 +170,7 @@
 %define TRN_LOFF_WUP        584             ; u64 (= 2*D + 4*D*D + FF*D)
 %define TRN_LOFF_WDOWN      592             ; u64 (= 2*D + 4*D*D + 2*FF*D)
 
-; Dataset mmap & train/val encoded token arrays
-%define TRN_DATA_MMAP       600             ; void*
+; Encoded dataset and its train/validation split
 %define TRN_DATA_SIZE       608             ; u64 (raw file bytes)
 %define TRN_TOK_IDS         616             ; u8* (encoded dataset, same len as DATA_SIZE)
 %define TRN_TRAIN_LEN       624             ; u64 (90% split)
@@ -150,9 +181,20 @@
 %define TRN_LAST_LOSS       648             ; f32
 %define TRN_LAST_GNORM      652             ; f32
 %define TRN_LAST_LR         656             ; f32
+%define TRN_DATA_HASH       664             ; u64 (full checkpoint only)
 
 ; Vocabulary tables (embedded directly in g_trn)
 %define TRN_ID_TO_BYTE      672             ; u8[256]
 %define TRN_BYTE_TO_ID      928             ; u8[256]
 
 %define TRN_SIZE            1216            ; total struct size (64B multiple)
+
+; Resolve a byte using the v1 vocabulary tables in g_trn (rbx).
+; 0xFF denotes an unknown byte only when it falls outside the vocabulary.
+%macro BYTE_TO_TOKEN 2                  ; output r32, input index r64
+    movzx   %1, byte [rbx + TRN_BYTE_TO_ID + %2]
+    cmp     %1, [rbx + TRN_VOCAB]
+    jb      %%known
+    xor     %1, %1                      ; unknown bytes use token zero
+%%known:
+%endmacro

@@ -67,8 +67,10 @@ tui_isatty_stdout:
 ; ============================================================================
 tui_init:
     mov     [rel tui_threads], rdi
+    mov     rax, [rel g_trn + TRN_CUR_STEP]
+    mov     [rel tui_start_step], rax
+    mov     [rel tui_cur_step1], rax
     mov     qword [rel tui_n_train], 0
-    mov     qword [rel tui_cur_step1], 0
     mov     qword [rel tui_val_cnt], 0
     mov     qword [rel tui_has_val], 0
     mov     qword [rel tui_sample_len], 0
@@ -103,12 +105,12 @@ tui_record_train:
     mov     [rel tui_elapsed_ns], rdx
     lea     rax, [rdi + 1]
     mov     [rel tui_cur_step1], rax
-    cmp     rdi, MAX_TRAIN_HIST
+    mov     rax, [rel tui_n_train]
+    cmp     rax, MAX_TRAIN_HIST
     jae     .ret
     lea     rcx, [rel tui_train_hist]
-    vmovss  [rcx + rdi*4], xmm0
-    cmp     rax, [rel tui_n_train]
-    jbe     .ret
+    vmovss  [rcx + rax*4], xmm0
+    inc     rax
     mov     [rel tui_n_train], rax
 .ret:
     ret
@@ -529,11 +531,12 @@ tui_render:
     vsubsd  xmm0, xmm7, xmm6
     vmovsd  [rsp + 16], xmm0            ; y_span
 
-    ; Bin train_hist[0..n_train-1] into 140 horizontal sub-pixels
+    ; Bin this process's train_hist into 140 horizontal sub-pixels
     mov     r14, [rbx + TRN_STEPS]
+    sub     r14, [rel tui_start_step]
     cmp     r14, 1
     jbe     .denom_1
-    dec     r14                         ; denom = max(1, total_steps - 1)
+    dec     r14
     jmp     .bin_start
 .denom_1:
     mov     r14, 1
@@ -542,7 +545,7 @@ tui_render:
     lea     r8,  [rel tui_train_hist]
     lea     r9,  [rel tui_bin_sum]
     lea     r10, [rel tui_bin_cnt]
-    xor     ecx, ecx                    ; k = 0
+    xor     ecx, ecx
 .bin_lp:
     cmp     rcx, r15
     jae     .plot_bins
@@ -661,6 +664,7 @@ tui_render:
     ; Plot val_loss diamond markers onto 70x9 cell grid
 .plot_vals:
     mov     r14, [rbx + TRN_STEPS]
+    sub     r14, [rel tui_start_step]
     cmp     r14, 1
     jae     .vd_ok
     mov     r14, 1
@@ -673,9 +677,10 @@ tui_render:
 .pv_lp:
     cmp     rcx, r15
     jae     .render_start
-    mov     rax, [r8 + rcx*8]           ; v_step
-    imul    rax, rax, PLOT_COLS - 1     ; * 69
-    xor     edx, edx
+    mov     rdx, [r8 + rcx*8]
+    sub     rdx, [rel tui_start_step]
+    mov     eax, PLOT_COLS - 1
+    mul     rdx
     div     r14                         ; cx
     cmp     rax, PLOT_COLS - 1
     jbe     .vcx_ok
@@ -795,6 +800,11 @@ tui_render:
     call    tb_ansi
     lea     rsi, [rel s_chart_hdr]
     call    tb_ascii
+    mov     rdi, [rel tui_start_step]
+    call    tb_u64
+    mov     word [r12], '..'
+    add     r12, 2
+    add     r13, 2
     lea     rsi, [rel ansi_reset]
     call    tb_ansi
     mov     rdi, [rbx + TRN_STEPS]
@@ -987,7 +997,7 @@ tui_render:
     inc     qword [rsp + 24]
     jmp     .cy_lp
 
-    ; === ROW 15: X-axis with step ticks (0, mid, total_steps) ===
+    ; === ROW 15: X-axis with global step ticks (start, midpoint, planned total) ===
 .row15:
     call    tb_row_start                ; r13 = 2
     lea     rsi, [rel ansi_dim]
@@ -1003,8 +1013,13 @@ tui_render:
     lea     rsi, [rel u_bl_axis]
     mov     edx, 1
     call    tb_utf8                     ; r13 = 8
-    lea     rsi, [rel s_x0]
-    call    tb_ascii                    ; "step 0" -> r13 = 14
+    lea     rsi, [rel s_x_step]
+    call    tb_ascii
+    mov     rdi, [rel tui_start_step]
+    call    tb_u64
+    mov     byte [r12], ' '
+    inc     r12
+    inc     r13
 .r15_h1:
     cmp     r13, 40
     jae     .r15_mid
@@ -1017,7 +1032,9 @@ tui_render:
     inc     r12
     inc     r13
     mov     rdi, [rbx + TRN_STEPS]
-    shr     rdi, 1                      ; steps / 2
+    sub     rdi, [rel tui_start_step]
+    shr     rdi, 1
+    add     rdi, [rel tui_start_step]
     call    tb_u64
     mov     byte [r12], ' '
     inc     r12
@@ -1393,12 +1410,12 @@ s_cfg_p:        db "params=", 0
 s_cfg_b:        db "B=", 0
 s_cfg_t:        db " T=", 0
 s_cfg_thr:      db "threads=", 0
-s_chart_hdr:    db "Loss Curve (0..", 0
+s_chart_hdr:    db "Loss Curve (", 0
 s_chart_hdr2:   db ")    ", 0
 s_leg_tr:       db " train   ", 0
 s_leg_va:       db " val", 0
 s_leg_best:     db "    best_val=", 0
-s_x0:           db "step 0 ", 0
+s_x_step:       db "step ", 0
 s_step_lbl:     db "Step ", 0
 s_bar_open:     db " [", 0
 s_bar_close:    db "] ", 0
@@ -1420,6 +1437,7 @@ alignb 8
 g_sample_capture: resq 1
 tui_threads:      resq 1
 tui_n_train:      resq 1
+tui_start_step:    resq 1
 tui_cur_step1:    resq 1
 tui_val_cnt:      resq 1
 tui_has_val:      resq 1

@@ -22,4 +22,4 @@ echo "================================================================"
 TB_PID=$!
 trap 'kill "$TB_PID" 2>/dev/null || true' EXIT INT TERM
 
-DASH_PORT="$DASH_PORT" TB_PORT="$TB_PORT" "$PROJ/.venv/bin/python" "$PROJ/dashboard/server.py"
+DASH_HOST="${DASH_HOST:-$HOST_ADDR}" DASH_PORT="$DASH_PORT" TB_PORT="$TB_PORT" "$PROJ/.venv/bin/python" "$PROJ/dashboard/server.py"

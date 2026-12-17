@@ -1,0 +1,14 @@
+build/
+staging/
+out/
+*.iso
+*.img
+*.cpio
+*.cpio.*
+*.o
+*.ko
+*.ko.*
+*.bin
+*.asmbin
+*.log
+*.fd

@@ -56,7 +56,10 @@ def load_jsonl(path: str) -> List[dict]:
 def api_state() -> JSONResponse:
     pilot_dir = find_latest_pilot_dir()
     summary_path = os.path.join(pilot_dir, "pilot_summary.json")
-    summary = json.load(open(summary_path)) if os.path.isfile(summary_path) else {}
+    summary = {}
+    if os.path.isfile(summary_path):
+        with open(summary_path) as f:
+            summary = json.load(f)
     raw_items = load_jsonl(os.path.join(pilot_dir, "teacher_raw.jsonl"))
     events = load_jsonl(find_latest_events_file())
 
@@ -228,6 +231,15 @@ function drawChart(svgId, seriesList, yMin, yMax) {
   svg.innerHTML = html;
 }
 
+function escapeHtml(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function renderExamples() {
   if (!STATE) return;
   const exs = STATE.examples.filter(e => {
@@ -239,18 +251,18 @@ function renderExamples() {
   document.getElementById("exGrid").innerHTML = exs.map(e => `
     <div class="ex ${e.passed ? "pass" : "fail"}">
       <div class="ex-hdr">
-        <div><strong>${e.scenario_id}</strong> <span style="color:var(--muted)">(${e.split} · ${e.category})</span></div>
+        <div><strong>${escapeHtml(e.scenario_id)}</strong> <span style="color:var(--muted)">(${escapeHtml(e.split)} · ${escapeHtml(e.category)})</span></div>
         <div>
-          ${e.vm_verified ? `<span class="tag vm">VM ${e.latency_ms}ms</span>` : ""}
-          <span class="tag ${e.passed ? "pass" : "fail"}">${e.passed ? "PASS" : "FAIL"} r=${e.reward}</span>
+          ${e.vm_verified ? `<span class="tag vm">VM ${escapeHtml(e.latency_ms)}ms</span>` : ""}
+          <span class="tag ${e.passed ? "pass" : "fail"}">${e.passed ? "PASS" : "FAIL"} r=${escapeHtml(e.reward)}</span>
         </div>
       </div>
-      <div style="font-size:11px;color:var(--muted)">Expected: <b style="color:var(--text)">${e.expected_action}</b> · Pred: <b style="color:var(--cyan)">${e.pred_action}</b> ${e.disasm_patch ? `· Patch ASM: <b style="color:var(--green)">${e.disasm_patch}</b>` : ""}</div>
-      <pre>${e.student_target}</pre>
-      <div style="font-size:11px;color:${e.passed ? "#6ee7b7" : "#fca5a5"}">${e.tier}: ${e.detail} ${e.boot_id ? `(boot_id=${e.boot_id.slice(0,8)}.. up=${e.uptime}s)` : ""}</div>
+      <div style="font-size:11px;color:var(--muted)">Expected: <b style="color:var(--text)">${escapeHtml(e.expected_action)}</b> · Pred: <b style="color:var(--cyan)">${escapeHtml(e.pred_action)}</b> ${e.disasm_patch ? `· Patch ASM: <b style="color:var(--green)">${escapeHtml(e.disasm_patch)}</b>` : ""}</div>
+      <pre>${escapeHtml(e.student_target)}</pre>
+      <div style="font-size:11px;color:${e.passed ? "#6ee7b7" : "#fca5a5"}">${escapeHtml(e.tier)}: ${escapeHtml(e.detail)} ${e.boot_id ? `(boot_id=${escapeHtml(String(e.boot_id).slice(0,8))}.. up=${escapeHtml(e.uptime)}s)` : ""}</div>
       <details><summary>Inspect Input Telemetry &amp; Teacher Reasoning</summary>
-        <pre>${e.prompt}</pre>
-        ${e.teacher_reasoning ? `<pre style="color:#fcd34d">${e.teacher_reasoning}</pre>` : ""}
+        <pre>${escapeHtml(e.prompt)}</pre>
+        ${e.teacher_reasoning ? `<pre style="color:#fcd34d">${escapeHtml(e.teacher_reasoning)}</pre>` : ""}
       </details>
     </div>
   `).join("");
@@ -312,6 +324,6 @@ def index():
     return HTMLResponse(HTML_PAGE)
 
 if __name__ == "__main__":
-    host = os.environ.get("DASH_HOST", "0.0.0.0")
+    host = os.environ.get("DASH_HOST", "127.0.0.1")
     port = int(os.environ.get("DASH_PORT", "8780"))
     uvicorn.run(app, host=host, port=port, log_level="info")

@@ -1,0 +1,8 @@
+; bm_syscall.mac: pre-include (nasm -P) for every unmodified engine source
+; linked into the M3 blob. A raw Linux `syscall` becomes a call into the
+; blob's emulator (bm_dense_main.asm), so the engine's own code paths
+; (tokenizer mmap, gguf open/fstat/mmap, stderr prints) run in UEFI.
+; The engine keeps nothing below rsp across a syscall (no red zone use),
+; so the call's return address is safe there.
+extern bm_linux_syscall
+%idefine syscall call bm_linux_syscall

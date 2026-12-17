@@ -71,7 +71,7 @@ global gpt_sample
 %endmacro
 
 ; ============================================================================
-; int64 gpt_init_layout(void)
+; int64 gpt_init_layout(uint64 expected_n_params) ; zero for a fresh model
 ; Uses g_trn.{VOCAB, DIM, LAYERS, HEADS, HIDDEN, SEQ, BATCH, SAMPLE_ONLY}
 ; Computes parameter offsets, allocates parameter & activation arenas,
 ; precomputes RoPE cos/sin tables. Returns 0 on success, <0 on error.
@@ -84,6 +84,7 @@ gpt_init_layout:
     push    r14
     push    r15
     sub     rsp, 24                     ; 6*8 + 24 + 8 = 80 (16B aligned)
+    mov     [rsp], rdi
 
     lea     rbx, [rel g_trn]
 
@@ -146,7 +147,13 @@ gpt_init_layout:
     mov     [rbx + TRN_POFF_LM_HEAD], rax
     add     rax, rcx                    ; + V*D
     mov     [rbx + TRN_N_PARAMS], rax
+    mov     rcx, [rsp]
+    test    rcx, rcx
+    jz      .alloc_params
+    cmp     rax, rcx
+    jne     .err
 
+.alloc_params:
     ; Allocate parameter arena:
     ;   Train mode: params, grads, opt_m, opt_v (4 * aligned(n_params * 4))
     ;   Sample-only mode: params only (1 * aligned(n_params * 4))
@@ -549,12 +556,6 @@ gpt_free:
     call    sys_munmap
 .f_toks:
     mov     rdi, [rbx + TRN_TOK_IDS]
-    test    rdi, rdi
-    jz      .f_data
-    mov     rsi, [rbx + TRN_DATA_SIZE]
-    call    sys_munmap
-.f_data:
-    mov     rdi, [rbx + TRN_DATA_MMAP]
     test    rdi, rdi
     jz      .done
     mov     rsi, [rbx + TRN_DATA_SIZE]
@@ -1533,8 +1534,9 @@ gpt_sample:
     vmovss  [rsp + 20], xmm1
 
     lea     rbx, [rel g_trn]
-    lea     r12, [rel sample_tok_buf]   ; uint32[4096]
-    xor     r13d, r13d                  ; tok_len = 0
+    mov     r12, [rbx + TRN_BUF_BATCH_X] ; prompt ring, one sequence of T tokens
+    xor     r13d, r13d                  ; number of live tokens (up to T)
+    xor     ebp, ebp                    ; next write index
 
     ; Encode prompt_cstr (supporting literal "\n" -> 0x0A) and echo to stdout
     mov     r14, rdi
@@ -1568,18 +1570,32 @@ gpt_sample:
 .p_map:
 
     ; Map byte -> token ID via byte_to_id[byte]
-    movzx   eax, byte [rbx + TRN_BYTE_TO_ID + r15]
-    cmp     eax, 0xFF
-    jne     .p_id_ok
-    xor     eax, eax                    ; fallback to token 0
-.p_id_ok:
-    cmp     r13, 4096
-    jae     .p_lp
-    mov     [r12 + r13*4], eax
-    inc     r13
+    BYTE_TO_TOKEN eax, r15
+    mov     [r12 + rbp*4], eax
+    inc     rbp
+    cmp     r13, [rbx + TRN_SEQ]
+    adc     r13, 0                      ; grow by one until the ring is full
+    cmp     rbp, [rbx + TRN_SEQ]
+    jb      .p_lp
+    xor     ebp, ebp
     jmp     .p_lp
 
 .chk_empty:
+    ; If the full ring wraps, copy the prompt in order into batch Y for forward.
+    test    rbp, rbp
+    jz      .p_fits
+    cmp     r13, [rbx + TRN_SEQ]
+    jb      .p_fits
+    lea     rsi, [r12 + rbp*4]
+    mov     rdi, [rbx + TRN_BUF_BATCH_Y]
+    mov     rcx, r13
+    sub     rcx, rbp
+    rep     movsd
+    mov     rsi, r12
+    mov     rcx, rbp
+    rep     movsd
+    mov     r12, [rbx + TRN_BUF_BATCH_Y]
+.p_fits:
     test    r13, r13
     jnz     .gen_start
     mov     dword [r12], 0              ; seed with token 0 ('\n')
@@ -1591,25 +1607,16 @@ gpt_sample:
     cmp     r14, [rsp + 0]
     jae     .done
 
-    ; cur_T = min(tok_len, seq_len), start = tok_len - cur_T
-    mov     rcx, r13
-    cmp     rcx, [rbx + TRN_SEQ]
-    jbe     .t_ok
-    mov     rcx, [rbx + TRN_SEQ]
-.t_ok:
-    mov     r15, rcx                    ; save cur_T
-    mov     rax, r13
-    sub     rax, rcx                    ; start
-    lea     rdi, [r12 + rax*4]          ; x_toks = &buf[start]
+    mov     rdi, r12                    ; contiguous context in input order
     xor     esi, esi                    ; y_toks = NULL
     mov     edx, 1                      ; B = 1
-    ; rcx = cur_T
+    mov     rcx, r13                    ; cur_T
     xor     r8d, r8d                    ; compute_loss = 0
     xor     r9d, r9d                    ; write_dlogits = 0
     call    gpt_forward
 
     ; last_logits = BUF_LOGITS + (cur_T - 1) * V * 4
-    lea     rax, [r15 - 1]
+    lea     rax, [r13 - 1]
     imul    rax, [rbx + TRN_VOCAB]
     shl     rax, 2
     add     rax, [rbx + TRN_BUF_LOGITS]
@@ -1629,23 +1636,19 @@ gpt_sample:
     mov     rdx, [rbx + TRN_VOCAB]      ; vocab
     vmovss  xmm1, [rsp + 20]            ; topp
     mov     rcx, [rsp + 8]              ; &sample_rng
+    xor     r9, r9                      ; top_k disabled
     call    sample_top_p
 
 .got_tok:
     mov     rbp, rax                    ; next_tok
-    ; Append to sample_tok_buf (slide left by 1 if full at 4096)
-    cmp     r13, 4096
+    cmp     r13, [rbx + TRN_SEQ]
     jb      .append
-    mov     rcx, 0
-.shift_lp:
-    cmp     rcx, 4095
-    jae     .shift_done
-    mov     eax, [r12 + rcx*4 + 4]
-    mov     [r12 + rcx*4], eax
-    inc     rcx
-    jmp     .shift_lp
-.shift_done:
-    mov     r13, 4095
+    ; Discard the oldest token before appending when the window is full.
+    dec     r13
+    lea     rsi, [r12 + 4]
+    mov     rdi, r12
+    mov     rcx, r13
+    rep     movsd
 .append:
     mov     [r12 + r13*4], ebp
     inc     r13
@@ -1695,6 +1698,3 @@ md_beta2:    dq 0.999
 section .bss
 alignb 64
 g_trn:          resb TRN_SIZE
-
-alignb 64
-sample_tok_buf: resd 4096

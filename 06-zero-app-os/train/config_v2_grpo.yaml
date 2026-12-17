@@ -1,0 +1,41 @@
+model:
+  sft_checkpoint_or_base: "/mnt/ssd/models/minicpm5-2b/bf16"
+  adapter_path: "/mnt/ssd/data/zero-app-os/checkpoints/v2-sft-minicpm5-2b"
+  dtype: "bfloat16"
+
+hardware:
+  cuda_visible_devices: "0,1,2,3"
+  gradient_checkpointing: true
+  bf16: true
+
+grpo:
+  num_generations: 4
+  temperature: 0.7
+  max_completion_length: 1600
+  learning_rate: 1.0e-5
+  beta: 0.01
+  epsilon: 0.2
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 4
+  generation_batch_size: 16
+  max_steps: 120
+  logging_steps: 1
+  save_steps: 30
+  save_total_limit: 5
+  seed: 42
+
+dataset:
+  train_generate_jsonl: "/mnt/ssd/data/zero-app-os/v2_patch/train_generate.jsonl"
+  train_patch_jsonl: "/mnt/ssd/data/zero-app-os/v2_patch/train_patch.jsonl"
+
+qemu_oracle:
+  kernel_path: "/mnt/nvme/projects/zero-app-os/build/zero-app-os.elf"
+  workers_per_rank: 4
+  n_frames: 60
+  capture_renders_every_steps: 10
+  renders_dir: "/mnt/ssd/data/zero-app-os/v2_grpo_renders"
+
+logging:
+  output_dir: "/mnt/ssd/data/zero-app-os/checkpoints/v2-grpo-minicpm5-2b"
+  tensorboard_dir: "/mnt/nvme/projects/zero-app-os/runs/tb/v2_grpo"
+  metrics_jsonl: "/mnt/ssd/data/zero-app-os/v2_train_metrics.jsonl"

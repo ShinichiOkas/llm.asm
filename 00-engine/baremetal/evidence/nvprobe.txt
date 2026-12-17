@@ -1,0 +1,296 @@
+nvprobe: build, binary audit and QEMU transcripts
+Host: macOS arm64, NASM 3.02, QEMU 11.1.4 (TCG), Homebrew QEMU firmware
+FW=$(brew --prefix)/share/qemu (edk2-stable202408 x86_64 code, i386 VARS template).
+Run from 00-engine/baremetal. Serial lines carry seconds since QEMU start, added
+by a host-side reader that also sends 'x' on the serial input 3 s after the
+probe's prompt in the key-press runs. Screen-control escapes and carriage
+returns are removed. usb-copy.img, vga-copy.img, disk-*.img and vars-*.fd
+are fresh copies of build/nvprobe*/nvprobe.img and $FW/edk2-i386-vars.fd.
+The physical GPU was outside this setup: no QEMU device has vendor 10de.
+
+$ make nvprobe
+$ make nvprobe NVPROBE=build/nvprobe-vga NASMFLAGS=-DPROBE_VENDOR=0x1234
+The second build matches QEMU's standard VGA (1234:1111) so the BAR and BAR0
+read path runs against its framebuffer BAR.
+
+== Binary audit (build/nvprobe/BOOTX64.EFI) ==
+$ nasm -v
+NASM version 3.02 compiled on Jun 29 2026
+
+$ shasum -a 256 build/nvprobe/BOOTX64.EFI build/nvprobe/nvprobe.iso build/nvprobe/nvprobe.img
+2b7d54089b3faccd1b48bd77811c28c9368d1546eae27928deafdba6b90384a9  build/nvprobe/BOOTX64.EFI
+685053964a2ee937b1db38cc33bbdbcf400f0f25f6e253274c0f67a09bf81afc  build/nvprobe/nvprobe.iso
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  build/nvprobe/nvprobe.img
+
+$ ls -l build/nvprobe/BOOTX64.EFI build/nvprobe/nvprobe.iso build/nvprobe/nvprobe.img | awk '{print $5, $9}'
+13312 build/nvprobe/BOOTX64.EFI
+6291456 build/nvprobe/nvprobe.img
+4571136 build/nvprobe/nvprobe.iso
+
+$ objdump -p build/nvprobe/BOOTX64.EFI | grep -E 'AddressOfEntryPoint|ImageBase|SizeOfImage|^Subsystem|DllCharacteristics|Entry [15] '
+AddressOfEntryPoint     0000000000001026
+ImageBase               0000000180000000
+SizeOfImage             00004000
+Subsystem               0000000a	(EFI application)
+DllCharacteristics      00000140
+Entry 1 0000000000000000 00000000 Import Directory [parts of .idata]
+Entry 5 0000000000002000 0000000c Base Relocation Directory [.reloc]
+
+$ objdump -h build/nvprobe/BOOTX64.EFI | sed -n '/Idx/,$p'
+Idx Name          Size     VMA              Type
+  0 .text         00001000 0000000180001000 TEXT
+  1 .reloc        00001000 0000000180002000 DATA
+  2 .data         00000400 0000000180003000 DATA
+
+$ objdump -d --x86-asm-syntax=intel build/nvprobe/BOOTX64.EFI > build/nvprobe/text.dis; grep -c . build/nvprobe/text.dis
+496
+
+# Port I/O instructions in .text (IN, OUT, INS*, OUTS*), two disassemblers:
+$ grep -cE '\s(in|out|insb|insw|insd|outsb|outsw|outsd)\s' build/nvprobe/text.dis || true
+0
+
+$ dd if=build/nvprobe/BOOTX64.EFI bs=4096 skip=1 count=1 status=none | ndisasm -b 64 - | grep -cE '\s(in|out|insb|insw|insd|outsb|outsw|outsd)\s' || true
+0
+
+# Privileged instructions (CLI, STI, HLT, MSR, descriptor tables, CR writes, INT):
+$ grep -cE '\s(cli|sti|hlt|wrmsr|rdmsr|int|int3|lgdt|lidt|ltr|invlpg|wbinvd)\b|mov\s+cr[0-9]' build/nvprobe/text.dis || true
+0
+
+# The only indirect call is inside efi_call (0x180001000):
+$ grep -E 'call\s+(rax|qword)' build/nvprobe/text.dis
+180001022: ff d0                       	call	rax
+
+# Every call to efi_call: the object whose function table is indexed, and the slot.
+# Globals (.bss): 0x180003400 con_in, 0x180003408 con_out, 0x180003410 bs, 0x180003428 pci_io.
+$ awk -f build/nvprobe/slots.awk build/nvprobe/text.dis | sort | uniq -c
+   1 BootServices +0x138
+   2 BootServices +0x48
+   1 BootServices +0x50
+   1 BootServices +0x58
+   1 BootServices +0x60
+   2 BootServices +0x70
+   1 BootServices +0x98
+   1 BootServices +0xf8
+   2 ConIn +0x8
+   1 ConOut +0x30
+   1 ConOut +0x8
+   1 PciIo +0x10
+   1 PciIo +0x30
+   1 PciIo +0x70
+   1 PciIo +0x80
+
+# EFI_SYSTEM_TABLE fields read in entry (0x30 ConIn, 0x40 ConOut, 0x60 BootServices; RuntimeServices is 0x58):
+$ grep -E 'ptr \[rdx \+ 0x[0-9a-f]+\]' build/nvprobe/text.dis | awk -F'\t' '{print $NF}'
+rax, qword ptr [rdx + 0x30]
+rax, qword ptr [rdx + 0x40]
+rax, qword ptr [rdx + 0x60]
+
+# Protocol GUIDs present in the image:
+EFI_PCI_IO_PROTOCOL present
+EFI_BLOCK_IO_PROTOCOL absent
+EFI_DISK_IO_PROTOCOL absent
+EFI_SIMPLE_FILE_SYSTEM_PROTOCOL absent
+EFI_LOADED_IMAGE_PROTOCOL absent
+EFI_GLOBAL_VARIABLE absent
+
+# Source: no write-capable member, boot exit, runtime service or port I/O in code lines:
+$ grep -nE 'Write|WRITE|ExitBootServices|SetVariable|ResetSystem|SetWatchdog|0xcf8|0xcfc|^\s+(in|out|ins[bwd]?|outs[bwd]?)\s' tests/nvprobe.asm | grep -v ':;' || echo none
+none
+
+build/nvprobe/slots.awk, written by the audit:
+BEGIN { name["180003400"]="ConIn"; name["180003408"]="ConOut"; name["180003410"]="BootServices"; name["180003428"]="PciIo" }
+match($0, /mov\t(rdi|rax), qword ptr \[rip \+ 0x[0-9a-f]+\] +# 0x[0-9a-f]+/) {
+    split(substr($0, RSTART, RLENGTH), f, /[\t, ]+|# 0x/); src[f[2]] = f[length(f)] }
+match($0, /mov\trax, qword ptr \[(rdi|rax) \+ 0x[0-9a-f]+\]/) {
+    s = substr($0, RSTART, RLENGTH); base = (s ~ /\[rdi/) ? "rdi" : "rax"
+    sub(/.*\+ /, "", s); sub(/\]/, "", s); obj = name[src[base]]; slot = s }
+/call\t0x180001000 / { print (obj == "" ? "?" : obj) " +" slot }
+
+Slots: BootServices +0x48 FreePool, +0x50 CreateEvent, +0x58 SetTimer,
++0x60 WaitForEvent, +0x70 CloseEvent, +0x98 HandleProtocol, +0xf8 Stall,
++0x138 LocateHandleBuffer. ConIn +0x8 ReadKeyStroke. ConOut +0x8
+OutputString, +0x30 ClearScreen. PciIo +0x10 Mem.Read, +0x30 Pci.Read,
++0x70 GetLocation, +0x80 GetBarAttributes. Not present: PciIo +0x18
+Mem.Write, +0x20 Io.Read, +0x28 Io.Write, +0x38 Pci.Write; BootServices
++0xe8 ExitBootServices, +0x100 SetWatchdogTimer.
+
+== 1. GPT image as SATA disk, no input: 60 s timeout ==
+$ qemu-system-x86_64 -machine q35 -m 512 -drive if=pflash,format=raw,readonly=on,file=$FW/edk2-x86_64-code.fd -drive format=raw,file=build/nvprobe/nvprobe.img -serial stdio -display none
+   1.73 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+   1.73 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+   1.74 nvprobe: read-only NVIDIA GPU probe in UEFI boot services
+   1.74 No PCI config writes, no MMIO writes, no port I/O, no disk access.
+   1.74 PCI I/O handles: 6
+   1.74 display 0000:00:01.0 1234:1111 class 030000 skipped
+   1.74 no 10de display device
+   1.74 Press any key to return to firmware (60 s timeout).
+  61.74 Timed out.
+  61.75 Returning EFI_SUCCESS to firmware.
+  61.76 BdsDxe: loading Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+  61.76 BdsDxe: starting Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+  69.82 [front page text] Standard PC (Q35 + ICH9, 2009)pc-q35-11.12.00 GHzedk2-stable202408-prebuilt.qemu.org512 MB RAM <Standard English> Select Language ►Device Manager ►Boot Manager 
+Without a VARS flash, OVMF saves its variables to \NvVars on the first FAT
+volume it finds, so runs 1 and 4 added a 1393-byte NVVARS file to their
+images (not in run 3, whose USB copy stayed byte-identical). Runs 5 and 6
+attach a VARS flash; their images stay byte-identical.
+
+== 2. ISO as DVD, key press ==
+$ qemu-system-x86_64 -machine q35 -m 512 -drive if=pflash,format=raw,readonly=on,file=$FW/edk2-x86_64-code.fd -cdrom build/nvprobe/nvprobe.iso -serial stdio -display none
+   1.71 BdsDxe: loading Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0)
+   1.71 BdsDxe: starting Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0)
+   1.72 nvprobe: read-only NVIDIA GPU probe in UEFI boot services
+   1.72 No PCI config writes, no MMIO writes, no port I/O, no disk access.
+   1.72 PCI I/O handles: 6
+   1.72 display 0000:00:01.0 1234:1111 class 030000 skipped
+   1.72 no 10de display device
+   1.72 Press any key to return to firmware (60 s timeout).
+   4.73 [driver] sent 'x' on serial input
+   4.76 Key pressed.
+   4.76 Returning EFI_SUCCESS to firmware.
+   4.77 BdsDxe: loading Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+   4.77 BdsDxe: starting Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+  12.94 [front page text] Standard PC (Q35 + ICH9, 2009)pc-q35-11.12.00 GHzedk2-stable202408-prebuilt.qemu.org512 MB RAM <Standard English> Select Language ►Device Manager ►Boot Manager 
+
+== 3. GPT image as USB mass storage on xHCI, key press ==
+$ qemu-system-x86_64 -machine q35 -m 512 -drive if=pflash,format=raw,readonly=on,file=$FW/edk2-x86_64-code.fd -device qemu-xhci -drive if=none,id=usb,format=raw,file=usb-copy.img -device usb-storage,drive=usb,bootindex=1 -serial stdio -display none
+   1.73 BdsDxe: loading Boot0001 "UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:03.0-1" from PciRoot(0x0)/Pci(0x3,0x0)/USB(0x0,0x0)
+   1.73 BdsDxe: starting Boot0001 "UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:03.0-1" from PciRoot(0x0)/Pci(0x3,0x0)/USB(0x0,0x0)
+   1.73 nvprobe: read-only NVIDIA GPU probe in UEFI boot services
+   1.73 No PCI config writes, no MMIO writes, no port I/O, no disk access.
+   1.74 PCI I/O handles: 7
+   1.74 display 0000:00:01.0 1234:1111 class 030000 skipped
+   1.74 no 10de display device
+   1.74 Press any key to return to firmware (60 s timeout).
+   4.75 [driver] sent 'x' on serial input
+   4.77 Key pressed.
+   4.77 Returning EFI_SUCCESS to firmware.
+   4.78 BdsDxe: loading Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+   4.78 BdsDxe: starting Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+  12.79 [front page text] Standard PC (Q35 + ICH9, 2009)pc-q35-11.12.00 GHzedk2-stable202408-prebuilt.qemu.org512 MB RAM <Standard English> Select Language ►Device Manager ►Boot Manager 
+
+== 4. PROBE_VENDOR=0x1234 build, GPT image as SATA disk, key press ==
+$ qemu-system-x86_64 -machine q35 -m 512 -drive if=pflash,format=raw,readonly=on,file=$FW/edk2-x86_64-code.fd -drive format=raw,file=vga-copy.img -serial stdio -display none
+   1.72 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+   1.72 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+   1.73 nvprobe: read-only NVIDIA GPU probe in UEFI boot services
+   1.73 No PCI config writes, no MMIO writes, no port I/O, no disk access.
+   1.73 PCI I/O handles: 6
+   1.73 display 0000:00:01.0 1234:1111 class 030000
+   1.73   command 0007 status 0000
+   1.73   BAR0 mem32 prefetchable base 0000000080000000 length 0000000001000000
+   1.73   BAR2 mem32 base 0000000081085000 length 0000000000001000
+   1.73   PMC_BOOT_0         +000000 = 00000000
+   1.74   PMC_BOOT_42        +000A00 = 00000000 arch 00 impl 0
+   1.74   VRAM_MIB           +1183A4 = 00000000 0 MiB
+   1.74   FSP_BOOT_STATUS    +AD00BC = 00000000 FSP boot not complete
+   1.74   WPR2_HI_PFB        +1FA828 = 00000000 WPR2 down
+   1.74   WPR2_HI_HUBMMU     +88A828 = 00000000 WPR2 down
+   1.74   GSP_HWCFG2         +1100F4 = 00000000 lockdown 0
+   1.74   FSP_QUEUE_HEAD0    +8F2C00 = 00000000
+   1.74   FSP_QUEUE_TAIL0    +8F2C04 = 00000000
+   1.74   FSP_MSGQ_HEAD0     +8F2C80 = 00000000
+   1.75   FSP_MSGQ_TAIL0     +8F2C84 = 00000000
+   1.75 Press any key to return to firmware (60 s timeout).
+   4.76 [driver] sent 'x' on serial input
+   4.78 Key pressed.
+   4.78 Returning EFI_SUCCESS to firmware.
+   4.79 BdsDxe: loading Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+   4.79 BdsDxe: starting Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+  12.97 [front page text] Standard PC (Q35 + ICH9, 2009)pc-q35-11.12.00 GHzedk2-stable202408-prebuilt.qemu.org512 MB RAM <Standard English> Select Language ►Device Manager ►Boot Manager 
+
+== 5. GPT image as SATA disk with VARS flash, no input: 60 s timeout ==
+$ qemu-system-x86_64 -machine q35 -m 512 -drive if=pflash,format=raw,readonly=on,file=$FW/edk2-x86_64-code.fd -drive if=pflash,format=raw,file=vars-a.fd -drive format=raw,file=disk-a.img -serial stdio -display none
+   1.82 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+   1.82 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+   1.83 nvprobe: read-only NVIDIA GPU probe in UEFI boot services
+   1.83 No PCI config writes, no MMIO writes, no port I/O, no disk access.
+   1.83 PCI I/O handles: 6
+   1.83 display 0000:00:01.0 1234:1111 class 030000 skipped
+   1.83 no 10de display device
+   1.83 Press any key to return to firmware (60 s timeout).
+  61.82 Timed out.
+  61.82 Returning EFI_SUCCESS to firmware.
+  61.83 BdsDxe: loading Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+  61.84 BdsDxe: starting Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+  69.88 [front page text] Standard PC (Q35 + ICH9, 2009)pc-q35-11.12.00 GHzedk2-stable202408-prebuilt.qemu.org512 MB RAM <Standard English> Select Language ►Device Manager ►Boot Manager 
+
+== 6. PROBE_VENDOR=0x1234 build with VARS flash, key press ==
+$ qemu-system-x86_64 -machine q35 -m 512 -drive if=pflash,format=raw,readonly=on,file=$FW/edk2-x86_64-code.fd -drive if=pflash,format=raw,file=vars-b.fd -drive format=raw,file=disk-b.img -serial stdio -display none
+   1.76 BdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+   1.76 BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+   1.77 nvprobe: read-only NVIDIA GPU probe in UEFI boot services
+   1.77 No PCI config writes, no MMIO writes, no port I/O, no disk access.
+   1.77 PCI I/O handles: 6
+   1.77 display 0000:00:01.0 1234:1111 class 030000
+   1.77   command 0007 status 0000
+   1.77   BAR0 mem32 prefetchable base 0000000080000000 length 0000000001000000
+   1.78   BAR2 mem32 base 0000000081085000 length 0000000000001000
+   1.78   PMC_BOOT_0         +000000 = 00000000
+   1.78   PMC_BOOT_42        +000A00 = 00000000 arch 00 impl 0
+   1.78   VRAM_MIB           +1183A4 = 00000000 0 MiB
+   1.78   FSP_BOOT_STATUS    +AD00BC = 00000000 FSP boot not complete
+   1.78   WPR2_HI_PFB        +1FA828 = 00000000 WPR2 down
+   1.78   WPR2_HI_HUBMMU     +88A828 = 00000000 WPR2 down
+   1.78   GSP_HWCFG2         +1100F4 = 00000000 lockdown 0
+   1.78   FSP_QUEUE_HEAD0    +8F2C00 = 00000000
+   1.79   FSP_QUEUE_TAIL0    +8F2C04 = 00000000
+   1.79   FSP_MSGQ_HEAD0     +8F2C80 = 00000000
+   1.79   FSP_MSGQ_TAIL0     +8F2C84 = 00000000
+   1.79 Press any key to return to firmware (60 s timeout).
+   4.80 [driver] sent 'x' on serial input
+   4.83 Key pressed.
+   4.83 Returning EFI_SUCCESS to firmware.
+   4.84 BdsDxe: loading Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+   4.84 BdsDxe: starting Boot0000 "UiApp" from Fv(7CB8BDC9-F8EB-4F34-AAEA-3EE4AF6516A1)/FvFile(462CAA21-7614-4503-836E-8AB6F4662331)
+  13.00 [front page text] Standard PC (Q35 + ICH9, 2009)pc-q35-11.12.00 GHzedk2-stable202408-prebuilt.qemu.org512 MB RAM <Standard English> Select Language ►Device Manager ►Boot Manager 
+
+== Image digests before and after run 5 ==
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  build/nvprobe/nvprobe.img
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  disk-a.img
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  build/nvprobe/nvprobe.img
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  disk-a.img
+
+== Image digests before and after runs 2, 3 and 6 ==
+685053964a2ee937b1db38cc33bbdbcf400f0f25f6e253274c0f67a09bf81afc  build/nvprobe/nvprobe.iso
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  build/nvprobe/nvprobe.img
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  usb-copy.img
+5497a31e6fc7cd64ef91880b42da796c460e652de5900fa98cc6bf738db59892  build/nvprobe-vga/nvprobe.img
+5497a31e6fc7cd64ef91880b42da796c460e652de5900fa98cc6bf738db59892  disk-b.img
+685053964a2ee937b1db38cc33bbdbcf400f0f25f6e253274c0f67a09bf81afc  build/nvprobe/nvprobe.iso
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  build/nvprobe/nvprobe.img
+d9cfec71e90a4520aeac62a7e5cacc3577b7ae588fb47faafebee20a390c8e80  usb-copy.img
+5497a31e6fc7cd64ef91880b42da796c460e652de5900fa98cc6bf738db59892  build/nvprobe-vga/nvprobe.img
+5497a31e6fc7cd64ef91880b42da796c460e652de5900fa98cc6bf738db59892  disk-b.img
+
+Hardware run: RTX 5090 (GB202), ASUS ROG Crosshair X670E Extreme, BIOS 3902
+(AMI 2.22.1284), Ryzen 9 7950X3D. build/nvprobe/nvprobe.iso from this commit
+(BOOTX64.EFI sha256 2b7d5408...84a9) attached as a USB CD-ROM by an IP KVM,
+started from the F8 boot menu after a platform reset. Screen read off the KVM:
+
+nvprobe: read-only NVIDIA GPU probe in UEFI boot services
+No PCI config writes, no MMIO writes, no port I/O, no disk access.
+PCI I/O handles: 62
+display 0000:01:00.0 10DE:2B85 class 030000
+  command 0002 status 0010
+  BAR0 mem32 base 00000000D8000000 length 0000000004000000
+  BAR1 mem64 prefetchable base 000000F000000000 length 0000000800000000
+  BAR2 mem64 prefetchable base 000000F800000000 length 0000000002000000
+  BAR3 io base 000000000000F000 length 0000000000000080
+  PMC_BOOT_0         +000000 = 1B2000A1
+  PMC_BOOT_42        +000A00 = 1B2A1000 arch 1B impl 2
+  VRAM_MIB           +1183A4 = 00007F5F 32607 MiB
+  FSP_BOOT_STATUS    +AD00BC = 000000FF FSP boot complete
+  WPR2_HI_PFB        +1FA828 = 00000000 WPR2 down
+  WPR2_HI_HUBMMU     +88A828 = 00000000 WPR2 down
+  GSP_HWCFG2         +1100F4 = BADF4100 (priv error)
+  FSP_QUEUE_HEAD0    +8F2C00 = 00000000
+  FSP_QUEUE_TAIL0    +8F2C04 = 00000000
+  FSP_MSGQ_HEAD0     +8F2C80 = 00000000
+  FSP_MSGQ_TAIL0     +8F2C84 = 00000000
+display 0000:6C:00.0 1002:164E class 030000 skipped
+Press any key to return to firmware (60 s timeout).
+
+A key press returned EFI_SUCCESS; the firmware then opened its setup utility.
+Nothing hung. Readings: arch 0x1B (GB20x), 32,607 MiB VRAM, FSP booted before
+any OS, WPR2 down at both candidate offsets, GSP falcon registers PRI-locked to
+the host (0xBADF4100), FSP queues empty, bus master disabled (command 0x0002).

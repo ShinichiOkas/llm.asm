@@ -1,0 +1,17 @@
+// A smoke kernel for the K80, out[i] = i * 3 + base with
+// i = ctaid.x * ntid.x + tid.x, as CUDA 11.4 ptxas compiles it for sm_37
+// (kernel "smoke" in sm37_reference.ptx). Assembling this file reproduces
+// ptxas's 128 bytes exactly. The schedule bytes are ptxas's.
+// c[0x0][0x44]: stack top; c[0x0][0x28]: ntid.x; parameters from c[0x0][0x140].
+      MOV R1, c[0x0][0x44]                          | sched=0x30
+      S2R R0, SR_CTAID.X                            | sched=0x04
+      MOV32I R4, 0x3                                | sched=0x23
+      S2R R3, SR_TID.X                              | sched=0x28
+      IMAD R0, R0, c[0x0][0x28], R3                 | sched=0x04
+      MOV32I R3, 0x4                                | sched=0x28
+      ISCADD R2.CC, R0, c[0x0][0x140], 0x2          | sched=0x20
+      IMAD R4, R0, R4, c[0x0][0x148]                | sched=0x2b
+      IMAD.U32.U32.HI.X R3, R0, R3, c[0x0][0x144]   | sched=0x28
+      ST.E [R2], R4                                 | sched=0x04
+      EXIT                                          | sched=0x2e
+trap: BRA trap                                      | sched=0x00

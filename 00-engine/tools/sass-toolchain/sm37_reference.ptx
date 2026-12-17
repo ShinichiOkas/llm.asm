@@ -1,0 +1,284 @@
+// Reference kernels for the SM37 (Kepler GK210, Tesla K80) toolchain tests.
+// They cover the instructions that token-decoding kernels need. CUDA 11.4
+// ptxas, the last release that targets sm_37, compiles them:
+//
+//     ptxas -arch=sm_37 sm37_reference.ptx -o sm37_reference.cubin
+//
+// test_toolchain.py holds the code ptxas 11.4.152 emits for "smoke" and
+// "decode_set". With PTXAS_SM37 set, the tests recompile this file and compare.
+// "smoke" is also hello_sm37.sass. The other kernels widen the coverage.
+.version 7.4
+.target sm_37
+.address_size 64
+
+// The smoke kernel: out[i] = i * 3 + base.
+.visible .entry smoke(.param .u64 out, .param .u32 base)
+{
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<5>;
+    ld.param.u64 %rd1, [out];
+    ld.param.u32 %r1, [base];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.s32 %r5, %r2, %r3, %r4;
+    mad.lo.s32 %r4, %r5, 3, %r1;
+    cvta.to.global.u64 %rd2, %rd1;
+    mul.wide.u32 %rd3, %r5, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r4;
+    ret;
+}
+
+// Every instruction class that token-decoding kernels need: FFMA, FMUL, FADD,
+// MUFU, global and shared loads and stores, SHFL, BAR, ISETP, BRA, EXIT, S2R,
+// IMAD and ISCADD.
+.visible .entry decode_set(.param .u64 out, .param .u64 in, .param .u32 n, .param .f32 scale)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<24>;
+    .reg .f32 %f<24>;
+    .reg .b64 %rd<12>;
+    .shared .align 4 .b8 sm[1024];
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [in];
+    ld.param.u32 %r1, [n];
+    ld.param.f32 %f1, [scale];
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mad.lo.s32 %r5, %r3, %r4, %r2;
+    setp.ge.s32 %p1, %r5, %r1;
+    @%p1 bra DONE;
+    cvta.to.global.u64 %rd3, %rd2;
+    mul.wide.s32 %rd4, %r5, 4;
+    add.s64 %rd5, %rd3, %rd4;
+    ld.global.nc.f32 %f2, [%rd5];
+    ld.global.f32 %f3, [%rd5+16];
+    fma.rn.f32 %f4, %f2, %f1, %f3;
+    mul.f32 %f5, %f4, %f2;
+    add.f32 %f6, %f5, 0f3F000000;
+    ex2.approx.ftz.f32 %f7, %f6;
+    rsqrt.approx.ftz.f32 %f8, %f7;
+    rcp.approx.ftz.f32 %f9, %f8;
+    lg2.approx.ftz.f32 %f10, %f9;
+    shl.b32 %r6, %r2, 2;
+    mov.u32 %r7, sm;
+    add.s32 %r8, %r7, %r6;
+    st.shared.f32 [%r8], %f10;
+    bar.sync 0;
+    ld.shared.f32 %f11, [%r8+4];
+    mov.b32 %r9, %f11;
+    shfl.bfly.b32 %r10, %r9, 1, 31;
+    shfl.down.b32 %r11, %r10, 2, 31;
+    shfl.idx.b32 %r12, %r11, 0, 31;
+    mov.b32 %f12, %r12;
+    sub.f32 %f13, %f12, %f11;
+    mad.lo.s32 %r13, %r5, %r1, 7;
+    setp.lt.u32 %p2, %r13, 100;
+    selp.f32 %f14, %f13, %f12, %p2;
+    cvta.to.global.u64 %rd6, %rd1;
+    add.s64 %rd7, %rd6, %rd4;
+    st.global.f32 [%rd7], %f14;
+DONE:
+    ret;
+}
+
+// Q8-style dot product: int8 unpack, FP32 FMA, warp reduction, shared memory.
+.visible .entry gemv_q8(.param .u64 out, .param .u64 w, .param .u64 x, .param .u32 n, .param .f32 scale)
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<40>;
+    .reg .f32 %f<40>;
+    .reg .b64 %rd<20>;
+    .shared .align 16 .b8 red[512];
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [w];
+    ld.param.u64 %rd3, [x];
+    ld.param.u32 %r1, [n];
+    ld.param.f32 %f1, [scale];
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r30, %laneid;
+    mov.u32 %r31, %tid.y;
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r4, %r2;
+LOOP:
+    setp.ge.u32 %p1, %r4, %r1;
+    @%p1 bra REDUCE;
+    cvta.to.global.u64 %rd4, %rd2;
+    mul.wide.u32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd4, %rd5;
+    ld.global.nc.u32 %r5, [%rd6];
+    bfe.s32 %r6, %r5, 0, 8;
+    bfe.s32 %r7, %r5, 8, 8;
+    shr.s32 %r8, %r5, 24;
+    shr.u32 %r9, %r5, 16;
+    and.b32 %r10, %r9, 255;
+    cvt.rn.f32.s32 %f3, %r6;
+    cvt.rn.f32.s32 %f4, %r7;
+    cvt.rn.f32.s32 %f5, %r8;
+    cvt.rn.f32.u32 %f6, %r10;
+    cvta.to.global.u64 %rd7, %rd3;
+    mul.wide.u32 %rd8, %r4, 16;
+    add.s64 %rd9, %rd7, %rd8;
+    ld.global.nc.v4.f32 {%f7, %f8, %f9, %f10}, [%rd9];
+    fma.rn.f32 %f2, %f3, %f7, %f2;
+    fma.rn.f32 %f2, %f4, %f8, %f2;
+    fma.rn.f32 %f2, %f5, %f9, %f2;
+    fma.rn.f32 %f2, %f6, %f10, %f2;
+    mov.u32 %r11, %ntid.x;
+    add.s32 %r4, %r4, %r11;
+    bra LOOP;
+REDUCE:
+    shfl.down.b32 %f11, %f2, 16, 31;
+    add.f32 %f2, %f2, %f11;
+    shfl.down.b32 %f11, %f2, 8, 31;
+    add.f32 %f2, %f2, %f11;
+    shfl.bfly.b32 %f11, %f2, 4, 31;
+    add.f32 %f2, %f2, %f11;
+    shfl.up.b32 %f11, %f2, 2, 0;
+    add.f32 %f2, %f2, %f11;
+    shfl.idx.b32 %f11, %f2, %r30, 31;
+    add.f32 %f2, %f2, %f11;
+    and.b32 %r12, %r2, 31;
+    shr.u32 %r13, %r2, 5;
+    setp.ne.s32 %p2, %r12, 0;
+    shl.b32 %r14, %r13, 2;
+    mov.u32 %r15, red;
+    add.s32 %r16, %r15, %r14;
+    @!%p2 st.shared.f32 [%r16], %f2;
+    bar.sync 0;
+    setp.ne.s32 %p3, %r2, 0;
+    @%p3 bra DONE;
+    ld.shared.v4.f32 {%f12, %f13, %f14, %f15}, [red];
+    ld.shared.v2.f32 {%f16, %f17}, [red+16];
+    add.f32 %f18, %f12, %f13;
+    add.f32 %f18, %f18, %f14;
+    add.f32 %f18, %f18, %f15;
+    add.f32 %f18, %f18, %f16;
+    add.f32 %f18, %f18, %f17;
+    mul.f32 %f19, %f18, %f1;
+    cvta.to.global.u64 %rd10, %rd1;
+    mul.wide.u32 %rd11, %r3, 4;
+    add.s64 %rd12, %rd10, %rd11;
+    st.global.f32 [%rd12], %f19;
+DONE:
+    ret;
+}
+
+// RMSNorm-style scaling, softmax pieces, argmax, integer ops.
+.visible .entry misc(.param .u64 out, .param .u64 in, .param .u32 n, .param .f32 eps)
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<40>;
+    .reg .f32 %f<40>;
+    .reg .b64 %rd<20>;
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [in];
+    ld.param.u32 %r1, [n];
+    ld.param.f32 %f1, [eps];
+    mov.u32 %r2, %tid.x;
+    cvta.to.global.u64 %rd3, %rd2;
+    mul.wide.u32 %rd4, %r2, 8;
+    add.s64 %rd5, %rd3, %rd4;
+    ld.global.v2.f32 {%f2, %f3}, [%rd5];
+    mul.f32 %f4, %f2, %f2;
+    fma.rn.f32 %f4, %f3, %f3, %f4;
+    add.f32 %f5, %f4, %f1;
+    rsqrt.approx.f32 %f6, %f5;
+    mul.f32 %f7, %f2, %f6;
+    mul.f32 %f8, %f3, 0f3FB8AA3B;
+    ex2.approx.f32 %f9, %f8;
+    rcp.approx.f32 %f10, %f9;
+    sqrt.approx.f32 %f22, %f10;
+    lg2.approx.f32 %f23, %f22;
+    sin.approx.f32 %f24, %f23;
+    cos.approx.f32 %f25, %f24;
+    max.f32 %f11, %f7, %f10;
+    min.f32 %f12, %f7, %f25;
+    abs.f32 %f13, %f12;
+    neg.f32 %f14, %f13;
+    sub.f32 %f15, %f11, %f14;
+    setp.gt.f32 %p1, %f15, %f7;
+    selp.f32 %f16, %f15, %f7, %p1;
+    setp.lt.f32 %p2, %f16, 0f40000000;
+    selp.b32 %r3, %r2, %r1, %p2;
+    add.s32 %r4, %r3, -1;
+    sub.s32 %r5, %r1, %r3;
+    mul.lo.s32 %r6, %r5, %r4;
+    xor.b32 %r7, %r6, 0x55;
+    or.b32 %r8, %r7, %r2;
+    max.s32 %r9, %r8, %r1;
+    min.u32 %r10, %r9, 1000;
+    popc.b32 %r11, %r10;
+    cvt.rzi.s32.f32 %r12, %f16;
+    add.s32 %r13, %r12, %r11;
+    not.b32 %r14, %r13;
+    setp.eq.s32 %p3, %r14, 7;
+    setp.le.s32 %p4, %r14, %r1;
+    or.pred %p5, %p3, %p4;
+    selp.u32 %r15, 1, 0, %p5;
+    add.s32 %r16, %r15, %r14;
+    cvt.rn.f32.s32 %f17, %r16;
+    fma.rn.f32 %f18, %f17, 0f3F000000, %f16;
+    mul.f32 %f19, %f18, 0f40400000;
+    add.f32 %f20, %f19, 0fBF800000;
+    cvta.to.global.u64 %rd6, %rd1;
+    mul.wide.u32 %rd7, %r2, 16;
+    add.s64 %rd8, %rd6, %rd7;
+    st.global.v4.f32 [%rd8], {%f20, %f9, %f6, %f13};
+    st.global.v2.f32 [%rd8+32], {%f22, %f23};
+    st.global.u32 [%rd8+48], %r16;
+    st.global.u8 [%rd8+52], %r16;
+    ret;
+}
+
+// Global loads and stores: every size and cache operator.
+.visible .entry ldg(.param .u64 out, .param .u64 in)
+{
+    .reg .b32 %r<20>;
+    .reg .f32 %f<20>;
+    .reg .b64 %rd<20>;
+    .reg .b16 %h<4>;
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [in];
+    cvta.to.global.u64 %rd3, %rd2;
+    cvta.to.global.u64 %rd4, %rd1;
+    ld.global.nc.v2.f32 {%f1, %f2}, [%rd3];
+    ld.global.nc.s8 %r1, [%rd3+8];
+    ld.global.nc.s16 %r2, [%rd3+16];
+    ld.global.nc.u16 %r3, [%rd3+24];
+    ld.global.nc.u8 %r4, [%rd3+32];
+    ld.global.nc.v4.u32 {%r5, %r6, %r7, %r8}, [%rd3+48];
+    ld.global.nc.u64 %rd5, [%rd3+64];
+    ld.global.ca.f32 %f3, [%rd3+80];
+    ld.global.cg.f32 %f4, [%rd3+84];
+    ld.global.cs.f32 %f5, [%rd3+88];
+    ld.global.lu.f32 %f6, [%rd3+92];
+    ld.global.cv.f32 %f7, [%rd3+96];
+    add.f32 %f8, %f1, %f2;
+    add.f32 %f8, %f8, %f3;
+    add.f32 %f8, %f8, %f4;
+    add.f32 %f8, %f8, %f5;
+    add.f32 %f8, %f8, %f6;
+    add.f32 %f8, %f8, %f7;
+    add.s32 %r9, %r1, %r2;
+    add.s32 %r9, %r9, %r3;
+    add.s32 %r9, %r9, %r4;
+    add.s32 %r9, %r9, %r5;
+    add.s32 %r9, %r9, %r6;
+    add.s32 %r9, %r9, %r7;
+    add.s32 %r9, %r9, %r8;
+    cvt.u32.u64 %r10, %rd5;
+    add.s32 %r9, %r9, %r10;
+    st.global.f32 [%rd4], %f8;
+    st.global.cg.u32 [%rd4+4], %r9;
+    st.global.cs.u16 [%rd4+8], %r9;
+    st.global.wt.u32 [%rd4+12], %r9;
+    st.global.v2.u32 [%rd4+16], {%r9, %r10};
+    ret;
+}

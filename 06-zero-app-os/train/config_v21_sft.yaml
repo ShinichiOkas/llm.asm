@@ -1,0 +1,39 @@
+model:
+  name_or_path: "/mnt/ssd/models/minicpm5-2b-zeroapp/bf16_v2"
+  dtype: "bfloat16"
+  attn_implementation: "sdpa"
+
+hardware:
+  cuda_visible_devices: "0,1,2,3"
+  gradient_checkpointing: true
+  bf16: true
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+dataset:
+  train_generate_jsonl: "/mnt/ssd/data/zero-app-os/v21_arcade/train_generate.jsonl"
+  train_patch_jsonl: "/mnt/ssd/data/zero-app-os/v21_arcade/train_patch.jsonl"
+  val_generate_jsonl: "/mnt/ssd/data/zero-app-os/v21_arcade/val_generate.jsonl"
+  val_patch_jsonl: "/mnt/ssd/data/zero-app-os/v21_arcade/val_patch.jsonl"
+  max_seq_len: 3584
+  response_only_loss: true
+
+training:
+  output_dir: "/mnt/ssd/data/zero-app-os/checkpoints/v21-sft-minicpm5-2b"
+  logging_dir: "/mnt/nvme/projects/zero-app-os/runs/tb/v21_sft"
+  metrics_jsonl: "/mnt/ssd/data/zero-app-os/v21_train_metrics.jsonl"
+  num_train_epochs: 2
+  per_device_train_batch_size: 2
+  per_device_eval_batch_size: 2
+  gradient_accumulation_steps: 2
+  learning_rate: 8.0e-5
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.05
+  logging_steps: 5
+  eval_steps: 50
+  save_steps: 100
+  seed: 42

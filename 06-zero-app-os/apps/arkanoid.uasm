@@ -1,0 +1,314 @@
+; Zero-App Golden #3: Arkanoid (160x120 playfield scaled 4x4, Q8.8 ball, 50 bricks)
+; Bare 5-primitive ABI only (fb_ptr, stride, input_state, ticks_ms, exit)
+; Zero-flicker incremental erase/draw; Controls: A/D, Arrows, or Mouse X; Q exits
+mov r12, [rdi + 0x00]
+mov r13, [rdi + 0x08]
+mov r14, [rdi + 0x18]
+mov r15, 0x10100000
+mov [r15 + 0x100], rdi
+mov rax, [rdi + 0x10]
+mov [r15 + 0x108], rax
+mov dword [r15 + 0x110], 68
+mov dword [r15 + 0x114], 20480
+mov dword [r15 + 0x118], 24576
+mov dword [r15 + 0x11C], 220
+mov dword [r15 + 0x120], -384
+mov eax, [r14 + 0x00]
+mov [r15 + 0x124], eax
+mov dword [r15 + 0x128], 50
+mov dword [r15 + 0x12C], 68
+mov dword [r15 + 0x130], 80
+mov dword [r15 + 0x134], 96
+; Initialize 5 rows x 10 cols of rainbow bricks (value = row + 1)
+xor ecx, ecx
+init_bricks:
+  cmp ecx, 50
+  jae init_clear
+  mov eax, ecx
+  xor edx, edx
+  mov ebx, 10
+  div ebx
+  inc eax
+  mov [r15 + rcx*4], eax
+  inc ecx
+  jmp init_bricks
+init_clear:
+  ; Clear 640x480 playfield ONCE at startup
+  mov r8d, 128
+ic_y:
+  cmp r8d, 608
+  jae init_draw_all
+  mov rax, r8
+  imul rax, r13
+  lea rdi, [r12 + rax]
+  mov r9d, 192
+ic_x:
+  cmp r9d, 832
+  jae ic_yn
+  mov dword [rdi + r9*4], 0x00101420
+  inc r9d
+  jmp ic_x
+ic_yn:
+  inc r8d
+  jmp ic_y
+init_draw_all:
+  call draw_all_bricks
+  jmp draw_entities
+frame_loop:
+  mov eax, [r14 + 0x14]
+  cmp eax, 'q'
+  je do_exit
+  mov rdi, [r15 + 0x100]
+  mov rax, [rdi + 0x10]
+  mov rbx, [r15 + 0x108]
+  mov rcx, rax
+  sub rcx, rbx
+  cmp rcx, 16
+  jae do_tick
+  pause
+  jmp frame_loop
+do_tick:
+  mov [r15 + 0x108], rax
+  ; Erase previous paddle & ball before updating state
+  mov r8d, [r15 + 0x12C]
+  mov r9d, 108
+  mov r10d, 24
+  mov r11d, 4
+  mov edx, 0x00101420
+  call draw_rect_4x
+  mov r8d, [r15 + 0x130]
+  mov r9d, [r15 + 0x134]
+  mov r10d, 3
+  mov r11d, 3
+  mov edx, 0x00101420
+  call draw_rect_4x
+  ; Update paddle from mouse X if moved
+  mov eax, [r14 + 0x00]
+  cmp eax, [r15 + 0x124]
+  je pad_keys
+  mov [r15 + 0x124], eax
+  sub eax, 192
+  sar eax, 2
+  sub eax, 12
+  mov [r15 + 0x110], eax
+pad_keys:
+  movzx eax, byte [r14 + 0x3E]
+  movzx ebx, byte [r14 + 0x6B]
+  or eax, ebx
+  test eax, eax
+  jz pad_right
+  sub dword [r15 + 0x110], 3
+pad_right:
+  movzx eax, byte [r14 + 0x40]
+  movzx ebx, byte [r14 + 0x6D]
+  or eax, ebx
+  test eax, eax
+  jz pad_clamp
+  add dword [r15 + 0x110], 3
+pad_clamp:
+  cmp dword [r15 + 0x110], 2
+  jge pc_hi
+  mov dword [r15 + 0x110], 2
+pc_hi:
+  cmp dword [r15 + 0x110], 134
+  jle ball_x_step
+  mov dword [r15 + 0x110], 134
+ball_x_step:
+  ; Axis-separated ball X integration + wall/brick collision
+  mov eax, [r15 + 0x114]
+  add eax, [r15 + 0x11C]
+  cmp eax, 512
+  jge bx_hi
+  mov eax, 512
+  neg dword [r15 + 0x11C]
+bx_hi:
+  cmp eax, 39936
+  jle bx_store
+  mov eax, 39936
+  neg dword [r15 + 0x11C]
+bx_store:
+  mov [r15 + 0x114], eax
+  call hit_brick
+  test eax, eax
+  jz ball_y_step
+  neg dword [r15 + 0x11C]
+ball_y_step:
+  ; Axis-separated ball Y integration + wall/paddle/brick collision
+  mov eax, [r15 + 0x118]
+  add eax, [r15 + 0x120]
+  cmp eax, 512
+  jge by_bot
+  mov eax, 512
+  neg dword [r15 + 0x120]
+by_bot:
+  cmp eax, 29952
+  jle by_store
+  mov eax, 29952
+  neg dword [r15 + 0x120]
+by_store:
+  mov [r15 + 0x118], eax
+  call hit_brick
+  test eax, eax
+  jz chk_paddle
+  neg dword [r15 + 0x120]
+chk_paddle:
+  cmp dword [r15 + 0x120], 0
+  jle draw_entities
+  mov eax, [r15 + 0x118]
+  sar eax, 8
+  cmp eax, 105
+  jl draw_entities
+  cmp eax, 111
+  jg draw_entities
+  mov ebx, [r15 + 0x114]
+  sar ebx, 8
+  mov ecx, [r15 + 0x110]
+  sub ecx, 2
+  cmp ebx, ecx
+  jl draw_entities
+  add ecx, 28
+  cmp ebx, ecx
+  jg draw_entities
+  neg dword [r15 + 0x120]
+  mov ecx, [r15 + 0x110]
+  add ecx, 12
+  sub ebx, ecx
+  imul ebx, ebx, 24
+  mov [r15 + 0x11C], ebx
+draw_entities:
+  ; Draw paddle and save old_px
+  mov r8d, [r15 + 0x110]
+  mov [r15 + 0x12C], r8d
+  mov r9d, 108
+  mov r10d, 24
+  mov r11d, 4
+  mov edx, 0x0033EEFF
+  call draw_rect_4x
+  ; Draw ball and save old_bx, old_by
+  mov r8d, [r15 + 0x114]
+  sar r8d, 8
+  mov [r15 + 0x130], r8d
+  mov r9d, [r15 + 0x118]
+  sar r9d, 8
+  mov [r15 + 0x134], r9d
+  mov r10d, 3
+  mov r11d, 3
+  mov edx, 0x00FFFFFF
+  call draw_rect_4x
+  jmp frame_loop
+; Helper: check ball vs brick grid; on hit destroys exact brick, redraws bricks, returns 1
+hit_brick:
+  mov eax, [r15 + 0x118]
+  sar eax, 8
+  sub eax, 12
+  cmp eax, 0
+  jl hb_miss
+  cmp eax, 40
+  jge hb_miss
+  mov ecx, eax
+  shr ecx, 3
+  mov eax, [r15 + 0x114]
+  sar eax, 8
+  sub eax, 4
+  cmp eax, 0
+  jl hb_miss
+  cmp eax, 150
+  jge hb_miss
+  xor edx, edx
+  mov ebx, 15
+  div ebx
+  cmp eax, 10
+  jge hb_miss
+  imul ecx, ecx, 10
+  add ecx, eax
+  cmp dword [r15 + rcx*4], 0
+  je hb_miss
+  mov dword [r15 + rcx*4], 0
+  dec dword [r15 + 0x128]
+  call draw_all_bricks
+  mov eax, 1
+  ret
+hb_miss:
+  xor eax, eax
+  ret
+; Helper: draw all 50 brick slots (intact color or dark bg if destroyed)
+draw_all_bricks:
+  push rbp
+  xor ebp, ebp
+db_lp:
+  cmp ebp, 50
+  jae db_done
+  mov eax, [r15 + rbp*4]
+  mov edx, 0x00101420
+  test eax, eax
+  jz bc_ok
+  mov edx, 0x00FF3B3B
+  cmp eax, 2
+  jne bc3
+  mov edx, 0x00FF9922
+bc3:
+  cmp eax, 3
+  jne bc4
+  mov edx, 0x00FFE033
+bc4:
+  cmp eax, 4
+  jne bc5
+  mov edx, 0x0033DD66
+bc5:
+  cmp eax, 5
+  jne bc_ok
+  mov edx, 0x0033CCFF
+bc_ok:
+  mov eax, ebp
+  push rdx
+  xor edx, edx
+  mov ebx, 10
+  div ebx
+  mov r9d, eax
+  imul r9d, r9d, 8
+  add r9d, 12
+  mov r8d, edx
+  imul r8d, r8d, 15
+  add r8d, 4
+  pop rdx
+  mov r10d, 13
+  mov r11d, 6
+  call draw_rect_4x
+  inc ebp
+  jmp db_lp
+db_done:
+  pop rbp
+  ret
+; Helper: draw logical (r8d=x, r9d=y, r10d=w, r11d=h, edx=color) at 4x scale
+draw_rect_4x:
+  mov eax, r9d
+  shl eax, 2
+  add eax, 128
+  imul rax, r13
+  mov ebx, r8d
+  shl ebx, 2
+  add ebx, 192
+  lea rdi, [r12 + rax]
+  lea rdi, [rdi + rbx*4]
+  mov esi, r11d
+  shl esi, 2
+  mov ebx, r10d
+  shl ebx, 2
+dr_y:
+  test esi, esi
+  jz dr_done
+  xor ecx, ecx
+dr_x:
+  cmp ecx, ebx
+  jae dr_yn
+  mov [rdi + rcx*4], edx
+  inc ecx
+  jmp dr_x
+dr_yn:
+  add rdi, r13
+  dec esi
+  jmp dr_y
+dr_done:
+  ret
+do_exit:
+  exit 0

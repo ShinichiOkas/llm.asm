@@ -1,0 +1,56 @@
+build/native "/lib/firmware/nvidia/610.43.02/gsp_ga10x.bin"
+PASS native NASM executable: real R610 ELF, wire XOR, Radix3, GMMU
+PYTHONDONTWRITEBYTECODE=1 python3 tests/verify.py "/lib/firmware/nvidia/610.43.02/gsp_ga10x.bin" "build/open-gpu-kernel-modules-610.43.02"
+Ubuntu clang version 19.1.7 (++20250114103320+cd708029e0b2-1~exp1~20250114103432.75)
+GspFwWprMeta [256 bytes] magic@0+8 revision@8+8 sysmemAddrOfRadix3Elf@16+8 sizeOfRadix3Elf@24+8 sysmemAddrOfBootloader@32+8 sizeOfBootloader@40+8 bootloaderCodeOffset@48+8 bootloaderDataOffset@56+8 bootloaderManifestOffset@64+8 sysmemAddrOfSignature@72+8 sizeOfSignature@80+8 gspFwRsvdStart@88+8 nonWprHeapOffset@96+8 nonWprHeapSize@104+8 gspFwWprStart@112+8 gspFwHeapOffset@120+8 gspFwHeapSize@128+8 gspFwOffset@136+8 bootBinOffset@144+8 frtsOffset@152+8 frtsSize@160+8 gspFwWprEnd@168+8 fbSize@176+8 vgaWorkspaceOffset@184+8 vgaWorkspaceSize@192+8 bootCount@200+8 gspFwHeapVfPartitionCount@240+1 flags@241+1 pmuReservedSize@244+4 verified@248+8
+LibosMemoryRegionInitArgument [32 bytes] id8@0+8 pa@8+8 size@16+8 kind@24+1 loc@25+1
+GSP_ARGUMENTS_CACHED [152 bytes] messageQueueInitArguments.sharedMemPhysAddr@0+8 messageQueueInitArguments.pageTableEntryCount@8+4 messageQueueInitArguments.cmdQueueOffset@16+8 messageQueueInitArguments.statQueueOffset@24+8 messageQueueInitArguments.queueElementHdrSize@32+8 messageQueueInitArguments.queueElementSizeMin@40+8 messageQueueInitArguments.queueElementSizeMax@48+8 messageQueueInitArguments.queueHeaderAlign@56+4 messageQueueInitArguments.queueElementAlign@60+4 srInitArguments@64+12 gpuInstance@76+4 bDmemStack@80+1 profilerArgs@88+16 sysmemHeapArgs@104+16 rmStateMonitorBufferArgs@120+16 bindataArgs@136+16
+GspSystemInfo [952 bytes] gpuPhysAddr@0+8 gpuPhysFbAddr@8+8 gpuPhysInstAddr@16+8 gpuPhysIoAddr@24+8 nvDomainBusDeviceFunc@32+8 simAccessBufPhysAddr@40+8 notifyOpSharedSurfacePhysAddr@48+8 pcieAtomicsOpMask@56+8 consoleMemSize@64+8 maxUserVa@72+8 pciConfigMirrorBase@80+4 pciConfigMirrorSize@84+4 PCIDeviceID@88+4 PCISubDeviceID@92+4 PCIRevisionID@96+4 bGpuBehindBridge@124+1 bFlrSupported@125+1 bIsPrimary@896+1 bIsPassthru@842+1 hypervisorType@836+4 hostPageSize@920+8 acpiMethodData@160+676
+GspStaticConfigInfo [1600 bytes] fbRegionInfoParams.numFBRegions@320+4 fbRegionInfoParams.fbRegion@328+896 fb_length@1344+8 bar1PdeBase@1504+8 bar2PdeBase@1512+8 hInternalClient@1544+4 hInternalDevice@1548+4 hInternalSubdevice@1552+4 fwWprLayoutOffset@1576+16
+NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO [56 bytes] base@0+8 limit@8+8 reserved@16+8 performance@24+4 supportCompressed@28+1 supportISO@29+1 bProtected@30+1 blackList@31+18 regionTag@52+4
+NV_CHANNEL_ALLOC_PARAMS [376 bytes] hObjectError@0+4 hObjectBuffer@4+4 gpFifoOffset@8+8 gpFifoEntries@16+4 flags@20+4 hContextShare@24+4 hVASpace@28+4 hHandleVASpace@32+4 hUserdMemory@36+32 userdOffset@72+64 engineType@136+4 cid@140+4 subDeviceId@144+4 hObjectEccError@148+4 instanceMem@152+24 userdMem@176+24 ramfcMem@200+24 mthdbufMem@224+24 hPhysChannelGroup@248+4 internalFlags@252+4 errorNotifierMem@256+24 eccErrorNotifierMem@280+24 ProcessID@304+4 SubProcessID@308+4 encryptIv@312+12 decryptIv@324+12 hmacNonce@336+32 tpcConfigID@368+4
+NV_MEMORY_DESC_PARAMS [24 bytes] base@0+8 size@8+8 addressSpace@16+4 cacheAttrib@20+4
+rpc_gsp_rm_alloc_v [32 bytes] hClient@0+4 hParent@4+4 hObject@8+4 hClass@12+4 status@16+4 paramsSize@20+4 flags@24+4 reserved@28+4
+rpc_gsp_rm_control_v [40 bytes] hClient@0+4 hObject@4+4 cmd@8+4 status@12+4 paramsSize@16+4 rmapiRpcFlags@20+4 rmctrlFlags@24+4 rmctrlAccessRight@28+4 reserved0@32+8
+NV2080_CTRL_INTERNAL_PERF_BOOST_SET_PARAMS_2X [8 bytes] flags@0+1 duration@4+4
+rpc_set_page_directory_v [48 bytes] hClient@0+4 hDevice@4+4 pasid@8+4 params.physAddress@16+8 params.numEntries@24+4 params.flags@28+4 params.hVASpace@32+4 params.chId@36+4 params.subDeviceId@40+4 params.pasid@44+4
+GspLoadExecHsBinaryParams [80 bytes] imemPhysAddr@0+8 dmemPhysAddr@8+8 reserved64@16+16 ucodeImemVA@32+4 ucodeImemPA@36+4 ucodeImemSize@40+4 ucodeDmemVA@44+4 ucodeDmemPA@48+4 ucodeDmemSize@52+4 hsSigDmemAddr@56+4 engineIdMask@60+4 ucodeId@64+4 reserved32@68+12
+GSP_MSG_QUEUE_ELEMENT [16 bytes] mctpHeader@0+4 nvdmHeader@4+4 checkSum@8+4 seqNum@12+4
+rpc_message_header_v [32 bytes] header_version@0+4 signature@4+4 length@8+4 function@12+4 rpc_result@16+4 rpc_result_private@20+4 sequence@24+4 u@28+4
+msgqTxHeader [32 bytes] version@0+4 size@4+4 msgSize@8+4 msgCount@12+4 writePtr@16+4 flags@20+4 rxHdrOff@24+4 entryOff@28+4
+msgqRxHeader [4 bytes] readPtr@0+4
+FALCON_APPLICATION_INTERFACE_HEADER_V1 [4 bytes] version@0+1 headerSize@1+1 entrySize@2+1 entryCount@3+1
+FALCON_APPLICATION_INTERFACE_ENTRY_V1 [8 bytes] id@0+4 dmemOffset@4+4
+FALCON_APPLICATION_INTERFACE_DMEM_MAPPER_V3 [64 bytes] version@4+2 size@6+2 cmd_in_buffer_offset@8+4 cmd_in_buffer_size@12+4 init_cmd@44+4
+FWSECLIC_READ_VBIOS_DESC [24 bytes] version@0+4 size@4+4 gfwImageOffset@8+8 gfwImageSize@16+4 flags@20+4
+FWSECLIC_FRTS_REGION_DESC [20 bytes] version@0+4 size@4+4 frtsRegionOffset4K@8+4 frtsRegionSize@12+4 frtsRegionMediaType@16+4
+FWSECLIC_FRTS_CMD [48 bytes] readVbiosDesc@0+24 frtsRegionDesc@24+20
+R610 constants {'ALLOC': '0x67', 'CONTROL': '0x4c', 'SET_PD': '0x36', 'CONTINUATION': '0x47', 'HS_EVENT': '0x1027', 'BOOST': '0x20800a9a', 'PTE_FB': '0x0', 'PTE_SYS': '0x2', 'PDE_FB': '0x1', 'PDE_SYS': '0x2', 'WPR_MAGIC_LO': '0x371a60b3', 'WPR_MAGIC_HI': '0xdc3aae21', 'WPR_REV': '0x1', 'FRTS_CMD': '0x15', 'FRTS_FLAGS': '0x2', 'FRTS_PAGES': '0x100', 'FRTS_MEDIA': '0x2', 'SHIFT': '0xc'}
+R610 inline helpers MCTP=c0000001 NVDM=2510de7e
+PASS wpr_meta: 256 bytes, including padding and both canaries
+PASS libos_region: 32 bytes, including padding and both canaries
+PASS libos_region: 32 bytes, including padding and both canaries
+PASS cached_args: 152 bytes, including padding and both canaries
+PASS system_info: 952 bytes, including padding and both canaries
+PASS channel_params: 376 bytes, including padding and both canaries
+PASS set_page_directory: 48 bytes, including padding and both canaries
+PASS rm_alloc: 89 bytes, including padding and both canaries
+PASS rm_control: 97 bytes, including padding and both canaries
+PASS perf_boost: 48 bytes, including padding and both canaries
+PASS HS event: all 80 bytes, truncated event rejected
+PASS static config: 1600-byte response, all 16 regions and reservation summary
+PASS queue_init: 4096 bytes, including padding and both canaries
+PASS MCTP/NVDM full wire bytes, XOR fold, 63-slot wrap, full/empty, linked RX, continuation 71 and reply status
+PASS /lib/firmware/nvidia/610.43.02/gsp_ga10x.bin: 84,277,400 bytes SHA256=00da3fd9b41db8afd661c9dcec2a32a31d3c14b93e6d7112d4fb3f46876525ce; ELF image/version/GA10x signature [64, 84226048, 84226148, 10, 84271214, 4096]
+PASS Radix3 1 scatter frames / 1 leaf / 1 middle / 1 root: all 12,288 bytes
+PASS Radix3 512 scatter frames / 1 leaf / 1 middle / 1 root: all 12,288 bytes
+PASS Radix3 513 scatter frames / 2 leaf / 1 middle / 1 root: all 16,384 bytes
+PASS actual .fwimage reconstructed through all three DMA levels, SHA256=e7b78656dc1b96d7615b5950efccbe8e62fdd278f895b99a73df48529a60fbf4
+PASS Radix3 20,563 scatter frames / 41 leaf / 1 middle / 1 root: all 176,128 bytes
+PASS Radix3 262,145 scatter frames / 513 leaf / 2 middle / 1 root: all 2,113,536 bytes
+PASS VBIOS PCIR/NPDE chain, BIT checksum, Falcon 0x70, v3 FWSEC, full FRTS command; WPR 0x5fff00000 0x5fff00000 0x5ffe00000 0x5ffdfa000 0x5fada0000 0x5f2c00000 0x5f2b00000 0x5f2a00000
+PASS GA102 VA->PA: table aperture 1, policy 0, 4 KiB and 2 MiB FB/SYSMEM; all 65,536 bytes compared with Clang UVM-derived reference
+PASS GA102 VA->PA: table aperture 1, policy 1, 4 KiB and 2 MiB FB/SYSMEM; all 65,536 bytes compared with Clang UVM-derived reference
+PASS GA102 VA->PA: table aperture 2, policy 0, 4 KiB and 2 MiB FB/SYSMEM; all 65,536 bytes compared with Clang UVM-derived reference
+PASS GA102 VA->PA: table aperture 2, policy 1, 4 KiB and 2 MiB FB/SYSMEM; all 65,536 bytes compared with Clang UVM-derived reference
+OFFLINE SUITE PASS

@@ -58,6 +58,34 @@ static void advance_rip(Vmcb *vmcb, uint64_t fallback_len) {
     else vmcb->save.rip += fallback_len;
 }
 
+void hv_handle_vmmcall(Vmcb *vmcb, GuestRegs *regs, uint64_t pf_reinjected) {
+    if (vmcb->save.cpl != 0) {
+        inject_exception(vmcb, 13, true, 0);
+        return;
+    }
+    uint64_t cmd = vmcb->save.rax;
+    if (cmd == 0x53555247ULL) {
+        vmcb->save.rax = 0x4F4B5F52494E4731ULL;
+        regs->rbx = surgeon_get_heal_count();
+        regs->rcx = (uint64_t)r1_smp_num_cpus();
+        regs->rdx = surgeon_llm_is_ready() ? 1ULL : 0ULL;
+        kprintf("[VMMCALL] Status: heals=%u l1_cores=%d llm_ready=%d pf_pass=%lu\n",
+                surgeon_get_heal_count(), r1_smp_num_cpus(), surgeon_llm_is_ready() ? 1 : 0, pf_reinjected);
+    } else if (cmd == 0x53555248ULL) {
+        surgeon_redraw_hud();
+        vmcb->save.rax = 0;
+    } else if (cmd == 0x53555249ULL) {
+        R1ContextHint h;
+        if (guest_read_gva(vmcb->save.cr3, regs->rbx, &h, sizeof(h))) {
+            surgeon_set_hint(&h);
+            vmcb->save.rax = 0;
+        } else {
+            vmcb->save.rax = 1;
+        }
+    }
+    advance_rip(vmcb, 3);
+}
+
 static void setup_guest_vmcb(Vmcb *v, const LinuxGuestInit *init, uint64_t npt_cr3) {
     hv_memset(v, 0, sizeof(*v));
     hv_memset(&g_host_vmcb, 0, sizeof(g_host_vmcb));
@@ -266,27 +294,7 @@ void hv_main(uint64_t magic, uint64_t mbi_addr) {
         }
 
         if (code == VMEXIT_VMMCALL) {
-            uint64_t cmd = g_guest_vmcb.save.rax;
-            if (cmd == 0x53555247ULL) {
-                g_guest_vmcb.save.rax = 0x4F4B5F52494E4731ULL;
-                regs.rbx = surgeon_get_heal_count();
-                regs.rcx = (uint64_t)r1_smp_num_cpus();
-                regs.rdx = surgeon_llm_is_ready() ? 1ULL : 0ULL;
-                kprintf("[VMMCALL] Status: heals=%u l1_cores=%d llm_ready=%d pf_pass=%lu\n",
-                        surgeon_get_heal_count(), r1_smp_num_cpus(), surgeon_llm_is_ready() ? 1 : 0, pf_reinjected);
-            } else if (cmd == 0x53555248ULL) {
-                surgeon_redraw_hud();
-                g_guest_vmcb.save.rax = 0;
-            } else if (cmd == 0x53555249ULL) {
-                R1ContextHint h;
-                if (guest_read_gva(g_guest_vmcb.save.cr3, regs.rbx, &h, sizeof(h))) {
-                    surgeon_set_hint(&h);
-                    g_guest_vmcb.save.rax = 0;
-                } else {
-                    g_guest_vmcb.save.rax = 1;
-                }
-            }
-            advance_rip(&g_guest_vmcb, 3);
+            hv_handle_vmmcall(&g_guest_vmcb, &regs, pf_reinjected);
             continue;
         }
 

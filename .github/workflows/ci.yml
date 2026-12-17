@@ -1,0 +1,807 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_1_7b:
+        description: "Also run the Qwen3-1.7B smoke tests and bench, Q8_0 / Q4_0 / Q4_K (downloads ~4 GB per job)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: Phase 1 native Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check Q8_0 and DotProd with the recorded x86-64 results
+        run: |
+          test "$(uname -m)" = arm64
+          python3 -m venv "$RUNNER_TEMP/arm64"
+          source "$RUNNER_TEMP/arm64/bin/activate"
+          python3 -m pip install numpy
+          phase=01-qwen3-inference/arm64
+          make -C "$phase" -f Makefile.macos THREADS=1 all build/macos/threads/test_logits
+          python3 "$phase/test_threads.py" "$phase/build/macos/threads/asm-llm"
+          make -C "$phase" -f Makefile.macos smoke build/macos/test_logits
+          make -C "$phase" -f Makefile.macos DOTPROD=1 smoke build/macos/dotprod/test_logits
+          make -C "$phase" -f Makefile.macos TEXT=1 all build/macos/text/test_logits
+          python3 "$phase/test_text.py" "$phase/build/macos/text/asm-llm"
+          otool -L "$phase/build/macos/asm-llm"
+          for dp in 0 1; do
+            out=build/macos
+            if [ "$dp" = 1 ]; then out=$out/dotprod; fi
+            make -C "$phase" -f Makefile.macos DOTPROD=$dp Q4=1
+            python3 "$phase/test_q4.py" --smoke "$phase/$out/q4/asm-llm"
+            make -C "$phase" -f Makefile.macos DOTPROD=$dp PREFILL=1 all "$out/prefill/test_logits"
+            python3 "$phase/test_prefill.py" "$phase/$out" "$phase/$out/prefill"
+          done
+
+  arm64-kernels:
+    name: ARMv8-A math and Q8_0 (Cortex-A72, QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install AArch64 binutils, Clang, LLD and user-mode emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu clang lld qemu-user python3-numpy
+      - name: Check the baseline kernels against NumPy
+        run: make -C shared/arm64 test
+      - name: Check ARM64 kernels and Phase 1 with Clang and LLD
+        run: |
+          flags=(--target=aarch64-linux-gnu -march=armv8-a -nostdlib -static -fuse-ld=lld -Wl,-z,noexecstack -x assembler)
+          out=shared/arm64/build
+          clang "${flags[@]}" shared/arm64/{test_math,math,matmul}.S -o "$out/test_math_clang"
+          python3 scripts/test_math.py qemu-aarch64 -cpu cortex-a72 "$out/test_math_clang"
+          python3 shared/arm64/test_edges.py qemu-aarch64 -cpu cortex-a72 "$out/test_math_clang"
+          phase1=01-qwen3-inference/arm64
+          clang "${flags[@]}" -I"$phase1" "$phase1"/{main,transformer,attention,syscalls}.S \
+            shared/arm64/{math,matmul}.S -o "$out/asm-llm-clang"
+          python3 "$phase1/test_parity.py" --smoke qemu-aarch64 -cpu cortex-a72 "$out/asm-llm-clang"
+
+  arm64-inference:
+    name: Phase 1 ARMv8-A token parity (Cortex-A72, QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build tools and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils-aarch64-linux-gnu qemu-user python3-numpy
+      - name: Build the x86-64 reference and generate synthetic fixtures
+        run: |
+          make inference
+          python3 scripts/test_export.py --work build/export-test --engine build/asm-llm
+      - name: Check text and token input parity
+        run: |
+          phase=01-qwen3-inference/arm64
+          make -C "$phase" TEXT=1 all build/text/test_logits
+          python3 "$phase/test_text.py" qemu-aarch64 -cpu cortex-a72 "$phase/build/text/asm-llm"
+      - name: Compare Q4_0 models with the x86-64 reference
+        run: |
+          make -C 01-qwen3-inference/arm64 Q4=1 test-q4
+          make -C 01-qwen3-inference/arm64 Q4=1 DOTPROD=1 test-q4
+      - name: Compare token IDs and check input bounds
+        run: make -C 01-qwen3-inference/arm64 test
+      - name: Check four-token prefill against serial ARM and x86-64
+        run: |
+          phase=01-qwen3-inference/arm64
+          make -C "$phase" PREFILL=1 test
+          python3 "$phase/test_prefill.py" qemu-aarch64 -cpu cortex-a72 "$phase/build" "$phase/build/prefill"
+      - name: Check optional ARM DotProd kernels and inference (QEMU max)
+        run: |
+          make -C shared/arm64 DOTPROD=1 test
+          make -C 01-qwen3-inference/arm64 DOTPROD=1 test
+          aarch64-linux-gnu-objdump -d 01-qwen3-inference/arm64/build/dotprod/asm-llm | grep -w sdot
+
+      - name: Check Linux worker counts and bit-exact results
+        run: make -C 01-qwen3-inference/arm64 THREADS=1 test-threads
+
+  arm64-baremetal:
+    name: Phase 2 ARMv8-A bare-metal token parity (Cortex-A72, QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install AArch64 binutils and system and user emulators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu qemu-system-arm qemu-user python3-numpy
+      - name: Compare one and two vCPUs with Phase 1 and check boot bounds
+        run: make -C 02-baremetal-os/arm64 test
+
+  engine:
+    name: 00-engine (Linux x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ipxe-qemu ovmf xorriso mtools dosfstools gdisk python3-numpy
+      - name: Build static Linux targets and verify SM86 kernels
+        run: |
+          make -C 00-engine verify-static verify-sass
+          make -C 00-engine/kernels/sm86/dense test-prompt-file
+      - name: Build static Linux targets and verify Volta SM70 kernels and CPU tests
+        run: |
+          make -C 00-engine TARGET=nvidia-gv100 TARGET_BIN=bin/nvidia-gv100 verify-static verify-sass
+          make -C 00-engine/kernels/sm70/dense test-gguf-cpu test-sampling
+      - name: Test SASS codec and instruction hazards
+        run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
+      - name: Test functional SASS emulator against in-tree dense kernels
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-emu
+      - name: Check SM120 decode verification scripts
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-decode-checks
+      - name: Test SM120 PDL QMD v5 baker and relink boundary safety
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-pdl
+      - name: Test SM120 prefill references (Chunkwise WY DeltaNet + MoE HMMA simulator)
+        run: make -C 00-engine/kernels/sm86/qwen35-moe test-prefill-ref
+      - name: Test Safetensors shard merge
+        run: python3 -B scripts/test_merge_safetensors.py
+      - name: Test Tiny C and the bare-metal HTTP handler
+        working-directory: 00-engine/baremetal
+        run: |
+          make build/test_tiny_c build/native_http_sec
+          python3 tests/test_tiny_c.py build/test_tiny_c
+          python3 tests/test_http_security.py build/native_http_sec
+      - name: Build and boot bare-metal SNP bmnet image in QEMU/OVMF (e1000 firmware SNP)
+        working-directory: 00-engine/baremetal
+        run: |
+          make bmnet
+          make bmnet-test
+          make netprobe
+          make netprobe-test
+          make test-bmload
+          make bmload-test
+      - name: x86-64 baseline host build (SSE2=1), ISA scan and parity with the AVX2 build
+        working-directory: 00-engine/kernels/sm86/dense
+        run: make -j2 verify-sse2 test-sse2-parity
+      - name: Build and binary-audit GB202 BM-B M1 UEFI images (S2-S8)
+        working-directory: 00-engine/baremetal
+        run: make bmb-audit-all
+      - name: Build and binary-audit the S9 M3 engine EFI
+        working-directory: 00-engine/baremetal
+        run: make m3hw-audit
+      - name: Build and binary-audit the S9 M5 qwen35-moe engine EFI and blob
+        working-directory: 00-engine/baremetal
+        run: make m5hw-audit
+      - name: Build bare-metal SM86 Qwen3.5 engine blob
+        run: make -C 00-engine/baremetal/qwen35 GPU_ISA=sm86
+      - name: Boot M5 qwen35-moe simulator in QEMU/OVMF and verify VRAM QMDs + HTTP completion
+        working-directory: 00-engine/baremetal
+        run: make m5sim-test
+      - name: Run GB202 engine HAL QEMU/OVMF test (ehsim)
+        working-directory: 00-engine/baremetal
+        run: make ehsim-test
+
+  bmb-sim:
+    name: GB202 BM-B M1 QEMU/OVMF sim suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ovmf xorriso mtools dosfstools
+      - name: Run M1 QEMU/OVMF simulation suite (S2-S8 + fault/timeout paths)
+        working-directory: 00-engine/baremetal
+        run: make bmb-sim-m1 BMB_SIM_JOBS=4
+
+  bmb-sim-m2:
+    name: GB202 BM-B M2 QEMU/OVMF sim suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-system-x86 ovmf xorriso mtools dosfstools
+      - name: Run M2 QEMU/OVMF simulation suite (S9 channels, hello kernel, DMA copy, fault paths)
+        working-directory: 00-engine/baremetal
+        run: make bmb-sim-m2 BMB_SIM_JOBS=4
+
+  # The SSE2=1 build's tests on an emulated Westmere CPU (no AVX). Pinned to
+  # Ubuntu 24.04: the tests run the runner's own python3 under qemu-user, and on
+  # the Ubuntu 26.04 image the dynamic loader itself uses AVX, so no dynamically
+  # linked program can start on the emulated CPU there.
+  engine-westmere:
+    name: 00-engine SSE2=1 on an emulated Westmere CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils qemu-user
+      - name: Build with SSE2=1, scan it, and run the tests natively and emulated
+        working-directory: 00-engine/kernels/sm86/dense
+        run: make -j2 verify-sse2 test-sse2-westmere
+      - name: Build and scan the Blackwell dense host with SSE2=1
+        working-directory: 00-engine/kernels/sm86/dense
+        run: make -j2 BUILD=build/sm120 SASS_DEFINES=-DSASS_SM120 verify-sse2
+
+  # Check the SM37 (Tesla K80) SASS toolchain against a pinned CUDA 11.4
+  # nvdisasm and ptxas. Archive checksums come from NVIDIA's
+  # redistrib_11.4.4.json. These tools are test-only; no GPU is needed.
+  engine-sm37:
+    name: 00-engine SM37 toolchain vs CUDA 11.4 nvdisasm and ptxas
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install NumPy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-numpy
+      - name: Fetch CUDA 11.4.152 nvdisasm and ptxas
+        run: |
+          base=https://developer.download.nvidia.com/compute/cuda/redist
+          mkdir -p "$RUNNER_TEMP/cuda114"
+          cd "$RUNNER_TEMP/cuda114"
+          curl -fsSL --retry 3 -O "$base/cuda_nvdisasm/linux-x86_64/cuda_nvdisasm-linux-x86_64-11.4.152-archive.tar.xz"
+          curl -fsSL --retry 3 -O "$base/cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-11.4.152-archive.tar.xz"
+          sha256sum -c - <<'SUMS'
+          6ab9bd7c31a54529762fddc9ebfc4d331a912bf97b47318b0b75bfbd3b8a5551  cuda_nvdisasm-linux-x86_64-11.4.152-archive.tar.xz
+          7250fc83b54f9089e67f3b506648fd8e70a9107baed968cb5de169c05831d5e5  cuda_nvcc-linux-x86_64-11.4.152-archive.tar.xz
+          SUMS
+          tar -xJf cuda_nvdisasm-linux-x86_64-11.4.152-archive.tar.xz --strip-components=2 cuda_nvdisasm-linux-x86_64-11.4.152-archive/bin/nvdisasm
+          tar -xJf cuda_nvcc-linux-x86_64-11.4.152-archive.tar.xz --strip-components=2 cuda_nvcc-linux-x86_64-11.4.152-archive/bin/ptxas
+          ./nvdisasm --version | tail -n 1
+          ./ptxas --version | tail -n 1
+      - name: Build the GK210 host helpers and verify the SM37 kernel pack
+        env:
+          PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils
+          make -C 00-engine TARGET=nvidia-gk210 verify-static verify-sse2
+          make -C 00-engine/kernels/sm37 test
+          make -C 00-engine TARGET=nvidia-gk210 verify-sass NVDISASM="$RUNNER_TEMP/cuda114/nvdisasm"
+      - name: Test the SM37 codec against nvdisasm, and the reference kernels against ptxas
+        working-directory: 00-engine/tools/sass-toolchain
+        env:
+          NVDISASM_SM37: ${{ runner.temp }}/cuda114/nvdisasm
+          PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
+        run: python3 -B -m unittest -v test_toolchain.KeplerTests
+      - name: Test the SM37 emulator on SASS that ptxas compiles, against NumPy
+        working-directory: 00-engine/tools/sass-toolchain
+        env:
+          PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
+        run: python3 -B -m unittest -v test_kepler_emu
+
+  # Build the RX 6600 (gfx1032) amdkfd engine and its test programs, and check
+  # every hand-encoded RDNA2 kernel byte for byte against llvm-mc. No GPU needed:
+  # nothing here opens /dev/kfd.
+  engine-gfx1032:
+    name: 00-engine gfx1032 (RX 6600) build and llvm-mc ISA check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils llvm python3 python3-numpy
+          llvm-mc --version
+      - name: Build the gfx1032 engine and test programs
+        run: make -C 00-engine/kernels/gfx1032
+      - name: Check the RDNA2 kernel encodings and CPU-side tests
+        run: |
+          make -C 00-engine/kernels/gfx1032 verify-isa test-cpu
+          python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1032/build/asm-llm-rdna2 00-engine/kernels/gfx1032/build/asm-llm-qwen4
+
+  # Build the RX 7900 XTX (gfx1100) amdkfd engine and its test programs, and check
+  # every hand-encoded RDNA3 kernel byte for byte against llvm-mc. No GPU needed:
+  # nothing here opens /dev/kfd.
+  engine-gfx1100:
+    name: 00-engine gfx1100 (RX 7900 XTX) build and llvm-mc ISA check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils llvm python3
+          llvm-mc --version
+      - name: Build the gfx1100 engine and test programs
+        run: make -C 00-engine/kernels/gfx1100
+      - name: Check the RDNA3 kernel encodings against llvm-mc
+        run: |
+          make -C 00-engine/kernels/gfx1100 verify-isa
+          python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1100/build/asm-llm-rdna3 00-engine/kernels/gfx1100/build/asm-llm-qwen4
+
+  # CPU-only build and ISA checks. Ubuntu 24.04's default LLVM predates gfx1201.
+  engine-gfx1201:
+    name: 00-engine gfx1201 (Radeon AI PRO R9700) build and llvm-mc ISA check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils llvm-20 python3
+      - name: Check the RDNA4 engine, kernel descriptors and encodings
+        run: |
+          export PATH="/usr/lib/llvm-20/bin:$PATH"
+          make -C 00-engine/kernels/gfx1201 verify-static verify-isa
+          python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1201/build/asm-llm-rdna4
+
+  # Fuzz the untrusted on-wire parsers (HTTP headers, chat JSON, DHCP options, and the 02 network
+  # stack's frames and DHCP messages) with a
+  # guard-page oracle: replay the committed corpus, then a short bounded libFuzzer run.
+  fuzz:
+    name: parser fuzzers (replay + short)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils clang   # clang ships the libFuzzer runtime on ubuntu-latest
+      - name: Replay committed corpora and self-test the oracle
+        working-directory: 00-engine/baremetal
+        run: make fuzz-replay
+      - name: Short bounded regression fuzz
+        working-directory: 00-engine/baremetal
+        run: make fuzz FUZZ_SECONDS=30
+      - name: Replay the network stack seeds (ARP / IPv4 / UDP / ICMP frames, DHCP messages)
+        run: make fuzz-net
+      - name: Short bounded fuzz of the network stack
+        run: make fuzz-net-run FUZZ_SECONDS=30
+
+  # Build every phase and smoke-test Zero-App OS. No model needed.
+  build:
+    name: build (all phases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm binutils file qemu-system-x86 ovmf mtools
+      - name: make all
+        run: make all
+      - name: Assemble UEFI loader (BOOTX64.EFI)
+        run: |
+          mkdir -p build/uefi
+          nasm -f bin -w+all -I02-baremetal-os/ -Ishared/ 02-baremetal-os/uefi_loader.asm -o build/uefi/BOOTX64.EFI
+          file build/uefi/BOOTX64.EFI
+          test -s build/uefi/BOOTX64.EFI
+      - name: Exercise UEFI cleanup across an OVMF firmware retry
+        run: python3 scripts/test_uefi_retry.py --timeout 45
+      - name: make check-all
+        run: make check-all
+      - name: Compile isolated UEFI tp_run runtime self-test image
+        run: make os UEFI_TP_SELFTEST=1
+      - name: Boot UEFI tp_run self-test under OVMF (TCG SMP)
+        run: |
+          set -euo pipefail
+          model="$RUNNER_TEMP/tp-run-dummy.asmbin"
+          image="$RUNNER_TEMP/tp-run-uefi.img"
+          log="$RUNNER_TEMP/tp-run-uefi.log"
+          python3 - "$model" <<'PY'
+          import struct, sys
+          data = bytearray(128)
+          data[:4] = b"ASML"
+          struct.pack_into("<9I", data, 4, 1, 64, 128, 1, 4, 2, 16, 256, 128)
+          struct.pack_into("<f", data, 40, 1.0e-6)
+          struct.pack_into("<f", data, 44, 10000.0)
+          struct.pack_into("<Q", data, 104, len(data))
+          with open(sys.argv[1], "wb") as f:
+              f.write(data)
+          PY
+          mkdir -p build/uefi
+          nasm -f bin -w+all -I02-baremetal-os/ -Ishared/ \
+            02-baremetal-os/uefi_loader.asm -o build/uefi/BOOTX64.EFI
+          python3 scripts/mkuefi_img.py --loader build/uefi/BOOTX64.EFI \
+            --kernel build/os-tp-run-selftest/asm-llm-os.elf64 \
+            --model "$model" --out "$image"
+          ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd"
+          ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd"
+          test -s "$ovmf_code" && test -s "$ovmf_vars"
+          cp "$ovmf_vars" "$RUNNER_TEMP/OVMF_VARS.fd"
+          set +e
+          timeout 90s qemu-system-x86_64 \
+            -machine q35 -accel tcg,thread=multi -cpu max -m 2G -smp 4 \
+            -drive if=pflash,format=raw,unit=0,file="$ovmf_code",readonly=on \
+            -drive if=pflash,format=raw,unit=1,file="$RUNNER_TEMP/OVMF_VARS.fd" \
+            -drive file="$image",format=raw,if=virtio \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            -display none -serial stdio -monitor none -no-reboot >"$log" 2>&1
+          rc=$?
+          set -e
+          cat "$log"
+          test "$rc" -eq 33
+          grep -Fq "TP_RUN UEFI self-test: PASS" "$log"
+      - name: Thread-pool callback regression (coverage, worker IDs and generation reuse)
+        run: make test-tp-run
+      - name: Compare the BPE tree to the scan on hosted and OS tokenizer objects
+        run: make bpe-check
+      - name: Build Phase 6 (06-zero-app-os, pure NASM)
+        run: |
+          make -C 06-zero-app-os
+          test -f 06-zero-app-os/build/zero-app-os.elf
+          ls -lh 06-zero-app-os/build/zero-app-os.elf
+      - name: Kernel unit tests (math, Q8_0 and Q4_0 matmul vs NumPy, batched Q8_0 tile edges)
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-numpy
+          python3 scripts/test_math.py
+          python3 scripts/test_sampling_cdf.py
+          make test-q4
+          make test-q8r
+      - name: Kernel is a valid Multiboot 1 image
+        run: |
+          sudo apt-get install -y --no-install-recommends grub-common
+          grub-file --is-x86-multiboot build/asm-llm-os.elf
+          grub-file --is-x86-multiboot 06-zero-app-os/build/zero-app-os.elf
+          echo "multiboot headers OK"
+      - name: --tokens bounds vs synthetic tiny model (no HF)
+        run: bash scripts/test_tokens_bounds.sh
+      - name: Bench comparison harness (stub binaries, no model needed)
+        run: bash scripts/tests/bench_compare_test.sh
+      - name: Boot and exercise Phase 6 in QEMU (no model)
+        run: make -C 06-zero-app-os smoke
+
+  # The AVX1=1 and SSE2=1 fallback builds, which no other job builds: scan both binaries
+  # against the profile, check the Phase 1 CPU gate under qemu-user, run the Q4_0 kernel
+  # tests, then boot the OS with Q8_0 and Q4_0 under KVM on a CPU model without AVX2 (AVX1)
+  # or without AVX (SSE2). One job per ISA, because every build mode shares build/.
+  isa:
+    name: ${{ matrix.isa }}=1 build (isa-check, CPU gate, boot on ${{ matrix.cpu }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - isa: AVX1
+            cpu: SandyBridge
+          - isa: SSE2
+            cpu: Westmere
+    env:
+      ISA: ${{ matrix.isa }}
+      CPU: ${{ matrix.cpu }}
+      MODEL: models/qwen3-0.6b-q8_0.asmbin
+      MODEL_Q4: models/qwen3-0.6b-q4_0.asmbin
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm binutils qemu-system-x86 qemu-user python3-numpy
+
+      - name: Build Phase 1 and the OS kernel
+        run: make inference os "$ISA=1"
+
+      - name: No instruction beyond the profile
+        run: make isa-check "$ISA=1"
+
+      - name: Phase 1 CPU gate under qemu-user CPU models
+        run: |
+          command -v qemu-x86_64   # test_cpu_check.py skips without it
+          python3 scripts/test_cpu_check.py build/asm-llm
+
+      - name: Q4_0 matmul and dequantization vs NumPy
+        run: make test-q4 "$ISA=1"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          grep -m1 'model name' /proc/cpuinfo
+
+      # same keys as the 0.6b q8_0 / q4_0 smoke jobs
+      - name: Restore Q8_0 model
+        id: cache-q8
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.MODEL }}
+          key: asmbin-0.6b-q8_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Restore Q4_0 model
+        id: cache-q4
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.MODEL_Q4 }}
+          key: asmbin-0.6b-q4_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Fetch and convert whatever the cache did not have
+        if: steps.cache-q8.outputs.cache-hit != 'true' || steps.cache-q4.outputs.cache-hit != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          q=()
+          [[ -f $MODEL ]] || q+=(q8_0)
+          [[ -f $MODEL_Q4 ]] || q+=(q4_0)
+          scripts/ci_fetch_model.sh 0.6b "${q[@]}"
+
+      - name: Generation test on ${{ matrix.cpu }} (8 tokens)
+        run: |
+          mkdir -p build/ci-logs
+          python3 scripts/test_qemu_boot.py gen --accel kvm --cpu "$CPU" \
+            --model "$MODEL" --expect-model Qwen3-0.6B --expect-quant Q8_0 \
+            --expect-isa "$ISA" --expect-text assist --max-tokens 8 --min-decode-toks 1.0 \
+            --log "build/ci-logs/gen-$ISA-$CPU.log"
+
+      - name: Q4_0 generation test on ${{ matrix.cpu }} (8 tokens)
+        run: |
+          python3 scripts/test_qemu_boot.py gen --accel kvm --cpu "$CPU" \
+            --model "$MODEL_Q4" --expect-model Qwen3-0.6B --expect-quant Q4_0 \
+            --expect-isa "$ISA" --sane-reply --max-tokens 8 --min-decode-toks 1.0 \
+            --log "build/ci-logs/gen-q4_0-$ISA-$CPU.log"
+
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: serial-logs-${{ matrix.isa }}
+          path: build/ci-logs/
+          if-no-files-found: ignore
+
+  # Boot the bare-metal OS in QEMU with KVM and check the serial output.
+  # Default: Qwen3-0.6B. Qwen3-1.7B is added only for a manual workflow_dispatch run.
+  smoke:
+    name: QEMU smoke (Qwen3-${{ matrix.size }} ${{ matrix.quant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.size == '1.7b' && 60 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ${{ fromJSON(inputs.run_1_7b && '["0.6b","1.7b"]' || '["0.6b"]') }}
+        quant: [q8_0, q4_0, q4_k]
+    env:
+      SIZE: ${{ matrix.size }}
+      QUANT: ${{ matrix.quant }}
+      EXPECT_MODEL: ${{ matrix.size == '1.7b' && 'Qwen3-1.7B' || 'Qwen3-0.6B' }}
+      EXPECT_QUANT: ${{ matrix.quant == 'q4_0' && 'Q4_0' || matrix.quant == 'q4_k' && 'Q4_K' || 'Q8_0' }}
+      # Q8_0 must give the reference greeting; lossy Q4 quants only a sane reply
+      REPLY_CHECK: ${{ matrix.quant == 'q8_0' && '--expect-text assist' || '--sane-reply' }}
+      RAM: ${{ matrix.size == '1.7b' && '4G' || '2G' }}
+      MODEL: models/qwen3-${{ matrix.size }}-${{ matrix.quant }}.asmbin
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm qemu-system-x86 python3-numpy \
+            grub-common grub-pc-bin xorriso mtools
+
+      - name: Build the OS kernel
+        run: make os
+
+      - name: Build the OS kernel with networking (NET=1)
+        run: make os NET=1
+
+      - name: Build the OS kernel with the token log (TLOG=1)
+        run: make os TLOG=1
+
+      - name: Build the OS kernel with the token log over the network (TLOG=1 NET=1)
+        run: make os TLOG=1 NET=1
+
+      - name: Build the network test image (make nettest)
+        run: make nettest
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Check CPU features (the kernel needs AVX2, FMA and F16C)
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+          missing=0
+          for f in avx2 fma f16c; do
+            if grep -m1 '^flags' /proc/cpuinfo | grep -qw "$f"; then
+              echo "cpu flag $f: yes"
+            else
+              echo "::error::cpu flag $f: MISSING"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Restore converted model cache
+        id: model-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.MODEL }}
+          # The pinned HF revision + SHA-256 hashes live in ci_fetch_model.sh,
+          # so changing the model (or the converter) changes the key.
+          key: asmbin-${{ matrix.size }}-${{ matrix.quant }}-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Fetch Qwen3 from Hugging Face and convert to .asmbin
+        if: steps.model-cache.outputs.cache-hit != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}   # optional; anonymous download works
+        run: scripts/ci_fetch_model.sh "$SIZE" "$QUANT"
+
+      - name: Banner test
+        run: |
+          mkdir -p build/ci-logs
+          python3 scripts/test_qemu_boot.py banner --accel kvm \
+            --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --expect-quant "$EXPECT_QUANT" \
+            --log "build/ci-logs/banner-$SIZE-$QUANT.log"
+
+      - name: Line history test (Up/Down over serial, no generation)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py hist --accel kvm \
+            --model "$MODEL" --ram "$RAM" \
+            --log "build/ci-logs/hist-$SIZE.log"
+
+      - name: Console regression tests (keyboard and completion, no generation)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          mkdir -p build/ci-logs/console
+          make console-check CONSOLE_ACCEL=tcg \
+            MODEL="$MODEL" \
+            CONSOLE_LOG_DIR=build/ci-logs/console \
+            2>&1 | tee build/ci-logs/console/console-check.log
+
+      - name: Generation test (batch prompt, 8 tokens)
+        run: |
+          python3 scripts/test_qemu_boot.py gen --accel kvm \
+            --model "$MODEL" --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --expect-quant "$EXPECT_QUANT" \
+            $REPLY_CHECK --max-tokens 8 --min-decode-toks 1.0 \
+            --log "build/ci-logs/gen-$SIZE-$QUANT.log"
+
+      - name: Sampling command test (no generation)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py samp --accel kvm \
+            --model "$MODEL" --ram "$RAM" \
+            --log "build/ci-logs/samp-$SIZE.log"
+
+      - name: Network test (NET=1 on a virtio-net card, DHCP lease from QEMU, /net output)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py net --accel kvm --kernel build/asm-llm-os-net.elf \
+            --model "$MODEL" --ram "$RAM" --log "build/ci-logs/net-$SIZE.log"
+
+      - name: Network cards other than virtio (e1000 and RTL8139 on QEMU, DHCP and /net)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          for nic in e1000 rtl8139; do
+            python3 scripts/test_qemu_boot.py net --accel kvm --nic "$nic" --kernel build/asm-llm-os-net.elf \
+              --model "$MODEL" --ram "$RAM" --log "build/ci-logs/net-$nic-$SIZE.log"
+          done
+
+      - name: Token log over the network (/tlog send and /tlog load against tools/tokhost.py)
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          python3 scripts/test_qemu_boot.py tlog --accel kvm --kernel build/asm-llm-os-tlog-net.elf \
+            --model "$MODEL" --ram "$RAM" --log "build/ci-logs/tlog-$SIZE.log"
+
+      - name: Build the GRUB ISO and boot it
+        if: matrix.size == '0.6b' && matrix.quant == 'q8_0'
+        run: |
+          make os-iso MODEL="$MODEL"
+          python3 scripts/test_qemu_boot.py banner --accel kvm \
+            --iso build/asm-llm-os.iso --ram "$RAM" --expect-model "$EXPECT_MODEL" \
+            --log "build/ci-logs/iso-banner-$SIZE.log"
+
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: serial-logs-${{ matrix.size }}-${{ matrix.quant }}
+          path: build/ci-logs/
+          if-no-files-found: ignore
+
+  # Q8_0 vs Q4_0 vs Q4_K speed on ONE runner (runner CPUs differ between jobs, so tok/s
+  # is only comparable within a job). Reuses the models cached by the smoke jobs.
+  bench:
+    name: QEMU/KVM bench (Qwen3-${{ matrix.size }} Q8_0 vs Q4_0 vs Q4_K)
+    needs: smoke
+    if: ${{ !cancelled() }}   # still bench when a smoke check failed
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.size == '1.7b' && 90 || 40 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ${{ fromJSON(inputs.run_1_7b && '["0.6b","1.7b"]' || '["0.6b"]') }}
+    env:
+      SIZE: ${{ matrix.size }}
+      RAM: ${{ matrix.size == '1.7b' && '4G' || '2G' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86 python3-numpy
+
+      - name: Build the OS kernel
+        run: make os
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+
+      - name: Restore Q8_0 model
+        id: cache-q8
+        uses: actions/cache@v6
+        with:
+          path: models/qwen3-${{ matrix.size }}-q8_0.asmbin
+          key: asmbin-${{ matrix.size }}-q8_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Restore Q4_0 model
+        id: cache-q4
+        uses: actions/cache@v6
+        with:
+          path: models/qwen3-${{ matrix.size }}-q4_0.asmbin
+          key: asmbin-${{ matrix.size }}-q4_0-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Restore Q4_K model
+        id: cache-q4k
+        uses: actions/cache@v6
+        with:
+          path: models/qwen3-${{ matrix.size }}-q4_k.asmbin
+          key: asmbin-${{ matrix.size }}-q4_k-${{ hashFiles('scripts/ci_fetch_model.sh', 'scripts/export_weights.py', 'scripts/merge_safetensors.py', 'scripts/imatrix/*.npz') }}
+
+      - name: Fetch and convert whatever the cache did not have
+        if: steps.cache-q8.outputs.cache-hit != 'true' || steps.cache-q4.outputs.cache-hit != 'true' || steps.cache-q4k.outputs.cache-hit != 'true'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          q=()
+          [[ -f models/qwen3-$SIZE-q8_0.asmbin ]] || q+=(q8_0)
+          [[ -f models/qwen3-$SIZE-q4_0.asmbin ]] || q+=(q4_0)
+          [[ -f models/qwen3-$SIZE-q4_k.asmbin ]] || q+=(q4_k)
+          scripts/ci_fetch_model.sh "$SIZE" "${q[@]}"
+
+      - name: Bench Q8_0 vs Q4_0 vs Q4_K (3 rounds, 64 decode tokens)
+        run: |
+          python3 scripts/ci_bench.py --ram "$RAM" --rounds 3 --max-tokens 64 \
+            --models models/qwen3-$SIZE-q8_0.asmbin models/qwen3-$SIZE-q4_0.asmbin \
+                     models/qwen3-$SIZE-q4_k.asmbin
+
+      - name: Upload serial logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-logs-${{ matrix.size }}
+          path: build/ci-logs/
+          if-no-files-found: ignore

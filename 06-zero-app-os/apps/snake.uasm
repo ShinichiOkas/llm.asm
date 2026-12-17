@@ -1,0 +1,300 @@
+; Zero-App Golden #2: Snake (40x30 board, 16x16 tiles, 1024-entry ring buffer)
+; Bare 5-primitive ABI only (fb_ptr, stride, input_state, ticks_ms, exit)
+; Zero-flicker incremental tile rendering; Controls: WASD / Arrows, Q exits
+mov r12, [rdi + 0x00]
+mov r13, [rdi + 0x08]
+mov r14, [rdi + 0x18]
+mov r15, 0x10100000
+mov [r15 + 0x1000], rdi
+mov rax, [rdi + 0x10]
+mov [r15 + 0x1008], rax
+; Init 4-segment snake at (17..20, 15) moving right, food ahead at (26, 15)
+mov dword [r15 + 0], 3857
+mov dword [r15 + 4], 3858
+mov dword [r15 + 8], 3859
+mov dword [r15 + 12], 3860
+mov dword [r15 + 0x1010], 3
+mov dword [r15 + 0x1014], 0
+mov dword [r15 + 0x1018], 4
+mov dword [r15 + 0x101C], 1
+mov dword [r15 + 0x1020], 0
+mov dword [r15 + 0x1024], 1
+mov dword [r15 + 0x1028], 0
+mov dword [r15 + 0x102C], 26
+mov dword [r15 + 0x1030], 15
+mov dword [r15 + 0x1034], 1
+mov dword [r15 + 0x1038], 19088743
+; Initial full draw (border + dark board + food + 4 snake segments)
+mov edx, 0x00226688
+call draw_border
+mov r8d, 128
+ic_y:
+  cmp r8d, 608
+  jae ic_done
+  mov rax, r8
+  imul rax, r13
+  lea rdi, [r12 + rax]
+  mov r9d, 192
+ic_x:
+  cmp r9d, 832
+  jae ic_yn
+  mov dword [rdi + r9*4], 0x00101820
+  inc r9d
+  jmp ic_x
+ic_yn:
+  inc r8d
+  jmp ic_y
+ic_done:
+  mov r8d, [r15 + 0x102C]
+  mov r9d, [r15 + 0x1030]
+  mov edx, 0x00FF4433
+  call draw_tile
+  xor ebx, ebx
+init_seg:
+  cmp ebx, 4
+  jae frame_loop
+  mov eax, [r15 + rbx*4]
+  mov r8d, eax
+  and r8d, 255
+  mov r9d, eax
+  shr r9d, 8
+  mov edx, 0x0033DD66
+  cmp ebx, 3
+  jne is_draw
+  mov edx, 0x00AAFF44
+is_draw:
+  call draw_tile
+  inc ebx
+  jmp init_seg
+frame_loop:
+  mov eax, [r14 + 0x14]
+  cmp eax, 'q'
+  je do_exit
+  ; Poll directional keys continuously (block 180-degree self-reversal)
+  movzx eax, byte [r14 + 0x31]
+  movzx ebx, byte [r14 + 0x68]
+  or eax, ebx
+  test eax, eax
+  jz chk_dn
+  cmp dword [r15 + 0x1020], 1
+  je chk_dn
+  mov dword [r15 + 0x1024], 0
+  mov dword [r15 + 0x1028], -1
+chk_dn:
+  movzx eax, byte [r14 + 0x3F]
+  movzx ebx, byte [r14 + 0x70]
+  or eax, ebx
+  test eax, eax
+  jz chk_lt
+  cmp dword [r15 + 0x1020], -1
+  je chk_lt
+  mov dword [r15 + 0x1024], 0
+  mov dword [r15 + 0x1028], 1
+chk_lt:
+  movzx eax, byte [r14 + 0x3E]
+  movzx ebx, byte [r14 + 0x6B]
+  or eax, ebx
+  test eax, eax
+  jz chk_rt
+  cmp dword [r15 + 0x101C], 1
+  je chk_rt
+  mov dword [r15 + 0x1024], -1
+  mov dword [r15 + 0x1028], 0
+chk_rt:
+  movzx eax, byte [r14 + 0x40]
+  movzx ebx, byte [r14 + 0x6D]
+  or eax, ebx
+  test eax, eax
+  jz chk_timer
+  cmp dword [r15 + 0x101C], -1
+  je chk_timer
+  mov dword [r15 + 0x1024], 1
+  mov dword [r15 + 0x1028], 0
+chk_timer:
+  mov rdi, [r15 + 0x1000]
+  mov rax, [rdi + 0x10]
+  mov rbx, [r15 + 0x1008]
+  mov rcx, rax
+  sub rcx, rbx
+  cmp rcx, 40
+  jae do_step
+  pause
+  jmp frame_loop
+do_step:
+  mov [r15 + 0x1008], rax
+  cmp dword [r15 + 0x1034], 0
+  je frame_loop
+  mov eax, [r15 + 0x1024]
+  mov [r15 + 0x101C], eax
+  mov ebx, [r15 + 0x1028]
+  mov [r15 + 0x1020], ebx
+  ; Old head -> compute new head (r8d=hx, r9d=hy)
+  mov ecx, [r15 + 0x1010]
+  mov edx, [r15 + rcx*4]
+  mov r8d, edx
+  and r8d, 255
+  add r8d, eax
+  mov r9d, edx
+  shr r9d, 8
+  add r9d, ebx
+  ; Wall collision check
+  cmp r8d, 0
+  jl game_over
+  cmp r8d, 40
+  jge game_over
+  cmp r9d, 0
+  jl game_over
+  cmp r9d, 30
+  jge game_over
+  ; Pack new head in r10d = (hy << 8) | hx
+  mov r10d, r9d
+  shl r10d, 8
+  or r10d, r8d
+  ; Self-collision scan over ring[tail..head]
+  mov eax, [r15 + 0x1014]
+  mov ebx, [r15 + 0x1010]
+self_chk:
+  cmp [r15 + rax*4], r10d
+  je game_over
+  cmp eax, ebx
+  je self_ok
+  inc eax
+  and eax, 1023
+  jmp self_chk
+self_ok:
+  ; Re-tint previous head to body green
+  push r8
+  push r9
+  mov ecx, [r15 + 0x1010]
+  mov eax, [r15 + rcx*4]
+  mov r8d, eax
+  and r8d, 255
+  mov r9d, eax
+  shr r9d, 8
+  mov edx, 0x0033DD66
+  call draw_tile
+  pop r9
+  pop r8
+  ; Push new head into ring buffer and draw lime head
+  mov eax, [r15 + 0x1010]
+  inc eax
+  and eax, 1023
+  mov [r15 + 0x1010], eax
+  mov [r15 + rax*4], r10d
+  push r8
+  push r9
+  mov edx, 0x00AAFF44
+  call draw_tile
+  pop r9
+  pop r8
+  ; Check food collision
+  cmp r8d, [r15 + 0x102C]
+  jne erase_tail
+  cmp r9d, [r15 + 0x1030]
+  jne erase_tail
+  ; Grow snake & spawn next food via LCG
+  cmp dword [r15 + 0x1018], 1020
+  jae erase_tail
+  inc dword [r15 + 0x1018]
+  mov eax, [r15 + 0x1038]
+  imul eax, eax, 1103515245
+  add eax, 12345
+  mov [r15 + 0x1038], eax
+  mov r8d, eax
+  shr r8d, 16
+  and r8d, 31
+  add r8d, 4
+  mov [r15 + 0x102C], r8d
+  mov r9d, eax
+  shr r9d, 8
+  and r9d, 15
+  add r9d, 6
+  mov [r15 + 0x1030], r9d
+  mov edx, 0x00FF4433
+  call draw_tile
+  jmp frame_loop
+erase_tail:
+  mov ecx, [r15 + 0x1014]
+  mov eax, [r15 + rcx*4]
+  mov r8d, eax
+  and r8d, 255
+  mov r9d, eax
+  shr r9d, 8
+  mov edx, 0x00101820
+  call draw_tile
+  mov eax, [r15 + 0x1014]
+  inc eax
+  and eax, 1023
+  mov [r15 + 0x1014], eax
+  jmp frame_loop
+game_over:
+  mov dword [r15 + 0x1034], 0
+  mov edx, 0x00FF2222
+  call draw_border
+  jmp frame_loop
+; Helper: draw 4px border frame in edx color around (192..832, 128..608)
+draw_border:
+  mov r8d, 124
+db_y:
+  cmp r8d, 612
+  jae db_done
+  mov rax, r8
+  imul rax, r13
+  lea rdi, [r12 + rax]
+  cmp r8d, 128
+  jb db_full
+  cmp r8d, 608
+  jae db_full
+  ; Side edges only: 188..191 and 832..835
+  mov [rdi + 752], edx
+  mov [rdi + 756], edx
+  mov [rdi + 760], edx
+  mov [rdi + 764], edx
+  mov [rdi + 3328], edx
+  mov [rdi + 3332], edx
+  mov [rdi + 3336], edx
+  mov [rdi + 3340], edx
+  jmp db_yn
+db_full:
+  mov r9d, 188
+db_x:
+  cmp r9d, 836
+  jae db_yn
+  mov [rdi + r9*4], edx
+  inc r9d
+  jmp db_x
+db_yn:
+  inc r8d
+  jmp db_y
+db_done:
+  ret
+; Helper: draw 14x14 tile inside 16x16 cell at (r8d=tx, r9d=ty, edx=color)
+draw_tile:
+  mov eax, r9d
+  shl eax, 4
+  add eax, 129
+  imul rax, r13
+  mov ecx, r8d
+  shl ecx, 4
+  add ecx, 193
+  lea rdi, [r12 + rax]
+  lea rdi, [rdi + rcx*4]
+  xor esi, esi
+dt_y:
+  cmp esi, 14
+  jae dt_done
+  xor ecx, ecx
+dt_x:
+  cmp ecx, 14
+  jae dt_yn
+  mov [rdi + rcx*4], edx
+  inc ecx
+  jmp dt_x
+dt_yn:
+  add rdi, r13
+  inc esi
+  jmp dt_y
+dt_done:
+  ret
+do_exit:
+  exit 0

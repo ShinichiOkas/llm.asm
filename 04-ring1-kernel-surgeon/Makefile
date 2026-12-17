@@ -37,7 +37,7 @@ HV_OBJS := \
 	$(HV_BLD)/surgeon.o \
 	$(HV_BLD)/main.o
 
-.PHONY: all hv crash-mod initramfs iso clean
+.PHONY: all hv crash-mod initramfs iso test-npt test-patch-validator clean
 
 all: iso
 
@@ -58,6 +58,14 @@ $(HV_ELF): $(HV_OBJS) $(HV_DIR)/linker.ld
 	@ls -lh $@
 
 hv: $(HV_ELF)
+
+test-npt: scripts/test_npt.c $(HV_DIR)/npt.c $(HV_DIR)/svm.h | $(HV_BLD)
+	$(CC) -O2 -Wall -Wextra -Werror -I$(HV_DIR) scripts/test_npt.c $(HV_DIR)/npt.c -o $(HV_BLD)/test_npt
+	$(HV_BLD)/test_npt
+
+test-patch-validator: scripts/test_patch_validator.c $(HV_DIR)/surgeon.c $(HV_DIR)/x86_decode.c $(HV_DIR)/svm.h | $(HV_BLD)
+	$(CC) -O2 -Wall -Wextra -Werror -I$(HV_DIR) scripts/test_patch_validator.c $(HV_DIR)/surgeon.c $(HV_DIR)/x86_decode.c -o $(HV_BLD)/test_patch_validator
+	$(HV_BLD)/test_patch_validator
 
 $(KO): guest/crash_mod/surgeon_crash.c guest/crash_mod/Makefile
 	$(MAKE) -C guest/crash_mod

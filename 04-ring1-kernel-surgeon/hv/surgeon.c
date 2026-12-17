@@ -55,6 +55,9 @@ bool surgeon_llm_is_ready(void) {
 void surgeon_set_hint(const R1ContextHint *hint) {
     if (hint && hint->magic == 0x52314854U) {
         g_hint = *hint;
+        g_hint.sym[sizeof(g_hint.sym) - 1] = '\0';
+        g_hint.contract[sizeof(g_hint.contract) - 1] = '\0';
+        g_hint.log_tail[sizeof(g_hint.log_tail) - 1] = '\0';
         g_hint_active = true;
     } else {
         g_hint_active = false;
@@ -133,29 +136,93 @@ static void copy_line_after(const char *p, char *dst, size_t cap) {
     dst[i] = '\0';
 }
 
-static bool validate_patch_bytes(const uint8_t *patch, int plen, int expected_len) {
+/* Allowlist of explicitly-decoded, non-privileged, non-control-flow 0F xx opcodes.
+ * Any other 0F xx opcode (privileged, SSE/3DNow/EXTRQ/INSERTQ/0F 38/0F 3A, or
+ * unknown/reserved) is rejected rather than falling through. */
+static bool is_safe_0f_opcode(uint8_t op2) {
+    if (op2 == 0x1F) return true;                     /* multi-byte NOP r/m */
+    if (op2 >= 0x40 && op2 <= 0x4F) return true;      /* CMOVcc r, r/m */
+    if (op2 >= 0x90 && op2 <= 0x9F) return true;      /* SETcc r/m8 */
+    if (op2 >= 0xC8 && op2 <= 0xCF) return true;      /* BSWAP r32/r64 */
+    switch (op2) {
+        case 0xA3: case 0xAB: case 0xB3: case 0xBB:   /* BT/BTS/BTR/BTC r/m, r */
+        case 0xA4: case 0xAC:                         /* SHLD/SHRD r/m, r, imm8 */
+        case 0xA5: case 0xAD:                         /* SHLD/SHRD r/m, r, CL */
+        case 0xAF:                                    /* IMUL r, r/m */
+        case 0xB0: case 0xB1:                         /* CMPXCHG r/m, r */
+        case 0xB6: case 0xB7: case 0xBE: case 0xBF:   /* MOVZX/MOVSX r, r/m */
+        case 0xBA:                                    /* BT/BTS/BTR/BTC r/m, imm8 */
+        case 0xBC: case 0xBD:                         /* BSF/BSR r, r/m */
+        case 0xC0: case 0xC1:                         /* XADD r/m, r */
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool surgeon_validate_patch_bytes(const uint8_t *patch, int plen, int expected_len) {
     if (plen != expected_len || plen <= 0 || plen > 15) return false;
     int pos = 0;
     while (pos < plen) {
-        uint8_t op = patch[pos];
-        if (op == 0xEB || op == 0xE8 || op == 0xE9 || op == 0xEA ||
-            op == 0xC3 || op == 0xC2 || op == 0xCB || op == 0xCA ||
-            op == 0xCF || op == 0xCC || op == 0xCD || op == 0xCE ||
-            op == 0xF4 || op == 0xFA || op == 0xFB || op == 0xFF ||
-            (op >= 0x70 && op <= 0x7F) || (op >= 0xE0 && op <= 0xE7)) {
-            return false;
+        int step = x86_decode_len(patch + pos, plen - pos);
+        if (step <= 0 || pos + step > plen) return false;
+
+        int end = pos + step;
+        int p = pos;
+        while (p < end) {
+            uint8_t b = patch[p];
+            if (b == 0x64 || b == 0x65 || b == 0xF0) {
+                return false; /* disallow FS/GS overrides and LOCK prefix */
+            }
+            if (b == 0x66 || b == 0x67 || b == 0xF2 || b == 0xF3 ||
+                b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26) {
+                p++;
+            } else {
+                break;
+            }
         }
-        if (op == 0x0F && pos + 1 < plen) {
-            uint8_t op2 = patch[pos + 1];
-            if (op2 == 0x0B || op2 == 0x05 || op2 == 0x07 || op2 == 0x30 ||
-                op2 == 0x32 || op2 == 0x01 || op2 == 0xB9 || op2 == 0xFF ||
-                (op2 >= 0x80 && op2 <= 0x8F)) {
+        if (p < end && (patch[p] & 0xF0) == 0x40) {
+            p++; /* skip REX prefix */
+            if (p >= end) return false;
+            /* REX must immediately precede the opcode; reject REX + legacy/REX desync */
+            uint8_t next = patch[p];
+            if ((next & 0xF0) == 0x40 ||
+                next == 0x66 || next == 0x67 || next == 0xF0 || next == 0xF2 ||
+                next == 0xF3 || next == 0x2E || next == 0x36 || next == 0x3E ||
+                next == 0x26 || next == 0x64 || next == 0x65) {
                 return false;
             }
         }
-        int step = x86_decode_len(patch + pos, plen - pos);
-        if (step <= 0 || pos + step > plen) return false;
-        pos += step;
+        if (p >= end) return false;
+
+        uint8_t op = patch[p];
+        if (op == 0xEB || op == 0xE8 || op == 0xE9 || op == 0xEA ||
+            op == 0xC3 || op == 0xC2 || op == 0xCB || op == 0xCA ||
+            op == 0xCF || op == 0xCC || op == 0xCD || op == 0xCE ||
+            op == 0xF1 || op == 0xF4 || op == 0xFA || op == 0xFB ||
+            op == 0xFD || op == 0xFF || op == 0x9B || op == 0x9D ||
+            op == 0x8E || op == 0x62 || op == 0xC4 || op == 0xC5 ||
+            op == 0x06 || op == 0x07 || op == 0x0E || op == 0x16 ||
+            op == 0x17 || op == 0x1E || op == 0x1F || op == 0x27 ||
+            op == 0x2F || op == 0x37 || op == 0x3F || op == 0x60 ||
+            op == 0x61 || op == 0x82 || op == 0x9A || op == 0xD4 ||
+            op == 0xD5 || op == 0xD6 ||
+            (op >= 0x6C && op <= 0x6F) ||
+            (op >= 0x70 && op <= 0x7F) ||
+            (op >= 0xA4 && op <= 0xA7) ||
+            (op >= 0xAA && op <= 0xAF) ||
+            (op >= 0xD8 && op <= 0xDF) ||
+            (op >= 0xE0 && op <= 0xE7) ||
+            (op >= 0xEC && op <= 0xEF)) {
+            return false;
+        }
+        if (op == 0x0F) {
+            if (p + 1 >= end) return false;
+            if (!is_safe_0f_opcode(patch[p + 1])) {
+                return false;
+            }
+        }
+        pos = end;
     }
     return (pos == plen);
 }
@@ -344,7 +411,7 @@ SurgeonResult surgeon_handle_fault(Vmcb *vmcb, GuestRegs *regs, uint32_t vector,
             patch_bytes[patch_len++] = (uint8_t)((hi << 4) | lo);
             q += 2;
         }
-        if (validate_patch_bytes(patch_bytes, patch_len, ilen)) {
+        if (surgeon_validate_patch_bytes(patch_bytes, patch_len, ilen)) {
             if (guest_write_gva(vmcb->save.cr3, rip_gva, patch_bytes, patch_len)) {
                 g_heal_count++;
                 decision = SURGEON_RES_PATCHED;

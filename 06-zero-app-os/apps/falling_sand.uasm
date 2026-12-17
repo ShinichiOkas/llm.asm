@@ -1,0 +1,279 @@
+; Zero-App Golden #1: Falling Sand Cellular Automaton (80x60 grid, 8x8 pixels)
+; Bare 5-primitive ABI only (fb_ptr, stride, input_state, ticks_ms, exit)
+; Controls: Mouse or WASD/Arrows move cursor, LMB or Space pours sand, Q exits
+mov r12, [rdi + 0x00]
+mov r13, [rdi + 0x08]
+mov r14, [rdi + 0x18]
+mov r15, 0x10100000
+mov [r15 + 0x5000], rdi
+mov rax, [rdi + 0x10]
+mov [r15 + 0x5008], rax
+mov dword [r15 + 0x5010], 40
+mov dword [r15 + 0x5014], 12
+mov dword [r15 + 0x5018], 0
+mov eax, [r14 + 0x00]
+mov [r15 + 0x501C], eax
+mov eax, [r14 + 0x04]
+mov [r15 + 0x5020], eax
+; Seed 3 initial grains at x=40, y=10..12 for gravity & mass conservation check
+mov dword [r15 + 9760], 1
+mov dword [r15 + 10080], 2
+mov dword [r15 + 10400], 3
+frame_loop:
+  mov eax, [r14 + 0x14]
+  cmp eax, 'q'
+  je do_exit
+  ; Wait >= 16 ms between simulation ticks
+  mov rdi, [r15 + 0x5000]
+  mov rax, [rdi + 0x10]
+  mov rbx, [r15 + 0x5008]
+  mov rcx, rax
+  sub rcx, rbx
+  cmp rcx, 16
+  jae do_tick
+  pause
+  jmp frame_loop
+do_tick:
+  mov [r15 + 0x5008], rax
+  inc dword [r15 + 0x5018]
+  ; Update cursor from PS/2 mouse if moved
+  mov eax, [r14 + 0x00]
+  mov ebx, [r14 + 0x04]
+  cmp eax, [r15 + 0x501C]
+  jne mouse_moved
+  cmp ebx, [r15 + 0x5020]
+  je chk_keys
+mouse_moved:
+  mov [r15 + 0x501C], eax
+  mov [r15 + 0x5020], ebx
+  sub eax, 192
+  sar eax, 3
+  cmp eax, 1
+  jge mx_lo
+  mov eax, 1
+mx_lo:
+  cmp eax, 78
+  jle mx_hi
+  mov eax, 78
+mx_hi:
+  mov [r15 + 0x5010], eax
+  sub ebx, 128
+  sar ebx, 3
+  cmp ebx, 1
+  jge my_lo
+  mov ebx, 1
+my_lo:
+  cmp ebx, 57
+  jle my_hi
+  mov ebx, 57
+my_hi:
+  mov [r15 + 0x5014], ebx
+chk_keys:
+  ; Keyboard cursor movement (WASD / Arrows)
+  movzx eax, byte [r14 + 0x3E]
+  movzx ebx, byte [r14 + 0x6B]
+  or eax, ebx
+  test eax, eax
+  jz k_right
+  cmp dword [r15 + 0x5010], 2
+  jl k_right
+  dec dword [r15 + 0x5010]
+k_right:
+  movzx eax, byte [r14 + 0x40]
+  movzx ebx, byte [r14 + 0x6D]
+  or eax, ebx
+  test eax, eax
+  jz k_up
+  cmp dword [r15 + 0x5010], 77
+  jg k_up
+  inc dword [r15 + 0x5010]
+k_up:
+  movzx eax, byte [r14 + 0x31]
+  movzx ebx, byte [r14 + 0x68]
+  or eax, ebx
+  test eax, eax
+  jz k_down
+  cmp dword [r15 + 0x5014], 2
+  jl k_down
+  dec dword [r15 + 0x5014]
+k_down:
+  movzx eax, byte [r14 + 0x3F]
+  movzx ebx, byte [r14 + 0x70]
+  or eax, ebx
+  test eax, eax
+  jz chk_pour
+  cmp dword [r15 + 0x5014], 56
+  jg chk_pour
+  inc dword [r15 + 0x5014]
+chk_pour:
+  ; Pour sand on LMB (mouse_buttons & 1) OR Space (keys[0x39] at r14+0x59)
+  mov eax, [r14 + 0x10]
+  and eax, 1
+  movzx ebx, byte [r14 + 0x59]
+  or eax, ebx
+  test eax, eax
+  jz sim_start
+  mov eax, [r15 + 0x5014]
+  imul eax, eax, 80
+  add eax, [r15 + 0x5010]
+  mov ecx, [r15 + 0x5018]
+  and ecx, 3
+  test ecx, ecx
+  jnz pour_col_ok
+  mov ecx, 1
+pour_col_ok:
+  cmp dword [r15 + rax*4], 0
+  jne sim_start
+  mov [r15 + rax*4], ecx
+sim_start:
+  ; Physics pass: scan bottom-to-top y = 58 down to 0, x = 1..78
+  mov r8d, 58
+sim_y:
+  cmp r8d, 0
+  jl render_start
+  mov r9d, 1
+sim_x:
+  cmp r9d, 79
+  jge sim_y_next
+  mov eax, r8d
+  imul eax, eax, 80
+  add eax, r9d
+  mov ecx, [r15 + rax*4]
+  test ecx, ecx
+  jz sim_x_next
+  ; Try directly below (y+1, x)
+  lea ebx, [rax + 80]
+  cmp dword [r15 + rbx*4], 0
+  jne try_diag
+  mov [r15 + rbx*4], ecx
+  mov dword [r15 + rax*4], 0
+  jmp sim_x_next
+try_diag:
+  mov edx, r8d
+  add edx, [r15 + 0x5018]
+  test edx, 1
+  jnz diag_rl
+  ; Try left-down then right-down
+  cmp r9d, 1
+  jle try_rd1
+  lea edx, [rbx - 1]
+  cmp dword [r15 + rdx*4], 0
+  jne try_rd1
+  mov [r15 + rdx*4], ecx
+  mov dword [r15 + rax*4], 0
+  jmp sim_x_next
+try_rd1:
+  cmp r9d, 78
+  jge sim_x_next
+  lea edx, [rbx + 1]
+  cmp dword [r15 + rdx*4], 0
+  jne sim_x_next
+  mov [r15 + rdx*4], ecx
+  mov dword [r15 + rax*4], 0
+  jmp sim_x_next
+diag_rl:
+  cmp r9d, 78
+  jge try_ld2
+  lea edx, [rbx + 1]
+  cmp dword [r15 + rdx*4], 0
+  jne try_ld2
+  mov [r15 + rdx*4], ecx
+  mov dword [r15 + rax*4], 0
+  jmp sim_x_next
+try_ld2:
+  cmp r9d, 1
+  jle sim_x_next
+  lea edx, [rbx - 1]
+  cmp dword [r15 + rdx*4], 0
+  jne sim_x_next
+  mov [r15 + rdx*4], ecx
+  mov dword [r15 + rax*4], 0
+sim_x_next:
+  inc r9d
+  jmp sim_x
+sim_y_next:
+  dec r8d
+  jmp sim_y
+render_start:
+  ; Render 80x60 grid as 8x8 pixel cells centered at (192, 128)
+  xor r8d, r8d
+ren_y:
+  cmp r8d, 60
+  jae frame_loop
+  xor r9d, r9d
+ren_x:
+  cmp r9d, 80
+  jae ren_y_next
+  mov eax, r8d
+  imul eax, eax, 80
+  add eax, r9d
+  mov ecx, [r15 + rax*4]
+  mov edx, 0x00121622
+  cmp r9d, 0
+  je col_wall
+  cmp r9d, 79
+  je col_wall
+  cmp r8d, 59
+  jne chk_sand_col
+  test ecx, ecx
+  jnz chk_sand_col
+  mov edx, 0x00243044
+  jmp chk_cursor
+col_wall:
+  mov edx, 0x00334455
+  jmp chk_cursor
+chk_sand_col:
+  cmp ecx, 1
+  je col_s1
+  cmp ecx, 2
+  je col_s2
+  cmp ecx, 3
+  je col_s3
+  jmp chk_cursor
+col_s1:
+  mov edx, 0x00F4C430
+  jmp chk_cursor
+col_s2:
+  mov edx, 0x00E6A817
+  jmp chk_cursor
+col_s3:
+  mov edx, 0x00FFE066
+chk_cursor:
+  cmp r9d, [r15 + 0x5010]
+  jne draw_cell
+  cmp r8d, [r15 + 0x5014]
+  jne draw_cell
+  mov edx, 0x00FFFFFF
+draw_cell:
+  mov eax, r8d
+  shl eax, 3
+  add eax, 128
+  imul rax, r13
+  mov ebx, r9d
+  shl ebx, 3
+  add ebx, 192
+  lea rdi, [r12 + rax]
+  lea rdi, [rdi + rbx*4]
+  xor ecx, ecx
+cell_y:
+  cmp ecx, 8
+  jae cell_done
+  mov [rdi + 0], edx
+  mov [rdi + 4], edx
+  mov [rdi + 8], edx
+  mov [rdi + 12], edx
+  mov [rdi + 16], edx
+  mov [rdi + 20], edx
+  mov [rdi + 24], edx
+  mov [rdi + 28], edx
+  add rdi, r13
+  inc ecx
+  jmp cell_y
+cell_done:
+  inc r9d
+  jmp ren_x
+ren_y_next:
+  inc r8d
+  jmp ren_y
+do_exit:
+  exit 0

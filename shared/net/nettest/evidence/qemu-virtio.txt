@@ -1,0 +1,30 @@
+nettest on QEMU virtio-net: build and run transcript
+Host: Linux 5.10.0-18-amd64, NASM version 2.15.05, QEMU emulator version 5.2.0 (Debian 1:5.2+dfsg-11+deb11u2), KVM
+Serial output with screen-control escapes and carriage returns removed; the status line is wrapped here.
+
+$ make nettest
+$ qemu-system-x86_64 -enable-kvm -cpu host -m 256 -kernel build/nettest-serial.elf -append "ip=dhcp" \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -display none -monitor none -serial file:nt.out -no-reboot   (stopped after 20 s)
+
+nettest: NIC diagnostics (PCI and USB)
+console type 2 size 80x25
+nic=4 (virtio-net)
+Ethernet controllers (bus:dev.fn vendor:device):
+00:03.0 1af4:1000
+mac 52:54:00:12:34:56
+dhcp: asking...
+ip 10.0.2.15 gw 10.0.2.2
+link=1 round=1
+  tx ok=1 fail=0
+  rx total=3 arp=1 ip=2 other=0
+  last type=0x0806 len=64 from 52:55:0a:00:02:02
+  answered: arp=0 ping=0
+  link=1 round=2
+  tx ok=2 fail=0
+  rx total=4 arp=2 ip=2 other=0
+  last type=0x0806 len=64 from 52:55:0a:00:02:02
+  answered: arp=0 ping=0
+  link=1 round=3
+  tx ok=3 fail=0
+  rx total=5 arp=3 ip=2 other=0
+  last type=0x0806 len=64 from 52:55:0a:00:02:02

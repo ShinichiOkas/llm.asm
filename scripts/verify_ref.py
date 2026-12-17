@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Independent Python/NumPy reference implementation for .asmbin Qwen3-0.6B (Q8_0)
+Independent Python/NumPy reference implementation for dense .asmbin Qwen3 (Q8_0)
 plus verification harness against:
   1. Original PyTorch BF16/FP32 Qwen3-0.6B (--compare-pt)
   2. Pure x86-64 assembly binary asm-llm (--compare-asm)
@@ -59,6 +59,7 @@ class AsmBinModel:
             self.off_final_norm,
             self.file_size,
         ) = hdr
+        self.off_lm_head = struct.unpack_from("<Q", self.buf, 112)[0]
 
         self.fp16_scales = bool(self.flags & 4) or (self.version >= 2)
         self.scale_bytes = 2 if self.fp16_scales else 4
@@ -69,7 +70,7 @@ class AsmBinModel:
 
     def close(self):
         self.layers.clear()
-        for attr in ("emb_q", "emb_s", "final_norm", "byte_to_tok", "tok_offsets", "ht", "ht_keys", "ht_merged", "ht_rank"):
+        for attr in ("emb_q", "emb_s", "lm_q", "lm_s", "final_norm", "byte_to_tok", "tok_offsets", "ht", "ht_keys", "ht_merged", "ht_rank"):
             if hasattr(self, attr):
                 delattr(self, attr)
         self.buf.release()
@@ -98,14 +99,17 @@ class AsmBinModel:
             rows, row_stride
         )
         q = raw[:, :cols].view(np.int8)
-        if self.fp16_scales:
-            s = np.ascontiguousarray(raw[:, cols:]).view("<f2").reshape(rows, nb).astype(np.float32)
-        else:
-            s = np.ascontiguousarray(raw[:, cols:]).view("<f4").reshape(rows, nb)
+        # Scales occupy a contiguous suffix within each row. Keep the
+        # row stride and let FP32 dot products promote FP16 scales on use.
+        s = raw[:, cols:].view("<f2" if self.fp16_scales else "<f4")
         return q, s
 
     def _load_weights(self):
         self.emb_q, self.emb_s = self._view_q8_0(self.off_embed, self.vocab_size, self.dim)
+        if self.flags & 1:
+            self.lm_q, self.lm_s = self.emb_q, self.emb_s
+        else:
+            self.lm_q, self.lm_s = self._view_q8_0(self.off_lm_head, self.vocab_size, self.dim)
         self.final_norm = np.frombuffer(self.buf, dtype="<f4", count=self.dim, offset=self.off_final_norm)
         self.layers = []
         for l in range(self.n_layers):
@@ -193,11 +197,21 @@ class AsmBinModel:
     def matvec_q8_f32(wq: np.ndarray, ws: np.ndarray, x: np.ndarray) -> np.ndarray:
         M, K = wq.shape
         nb = K // 32
-        wb = wq.reshape(M, nb, 32).astype(np.float32)
-        xb = x.reshape(nb, 32).astype(np.float32)
-        # Per-block FP32 dot products scaled by Q8_0 block scales (matches AVX2 kernel)
-        dots = np.einsum("mnb,nb->mn", wb, xb, optimize=True).astype(np.float32)
-        return np.sum(dots * ws, axis=1, dtype=np.float32)
+        xb = x.reshape(nb, 32).astype(np.float32, copy=False)
+        # Bound the FP32 expansion even for a full vocabulary projection.
+        rows = max(1, (1 << 20) // K)
+        result = np.empty(M, dtype=np.float32)
+        weights = np.empty((min(rows, M), nb, 32), dtype=np.float32)
+        products = np.empty(weights.shape[:2], dtype=np.float32)
+        for start in range(0, M, rows):
+            chunk = slice(start, min(M, start + rows))
+            count = chunk.stop - start
+            wb, dots = weights[:count], products[:count]
+            wb[:] = wq[chunk].reshape(count, nb, 32)
+            np.einsum("mnb,nb->mn", wb, xb, optimize=True, out=dots)
+            dots *= ws[chunk]
+            np.sum(dots, axis=1, dtype=np.float32, out=result[chunk])
+        return result
 
     @staticmethod
     def rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
@@ -271,7 +285,7 @@ class AsmBinModel:
         if not compute_logits:
             return None
         x = self.rmsnorm(x, self.final_norm, self.rms_norm_eps)
-        return self.matvec_q8_f32(self.emb_q, self.emb_s, x)
+        return self.matvec_q8_f32(self.lm_q, self.lm_s, x)
 
     def generate_greedy(self, prompt_ids: list[int], max_new_tokens: int = 64):
         max_len = len(prompt_ids) + max_new_tokens + 4
@@ -298,14 +312,34 @@ class AsmBinModel:
         return prefill_logits, gen
 
 
+def read_logits(path, vocab_size):
+    # np.fromfile silently drops a partial trailing element.
+    with open(path, "rb") as dump:
+        size = os.fstat(dump.fileno()).st_size
+        expected = vocab_size * 4
+        if size != expected:
+            raise ValueError(f"Bad logits dump: expected {expected} bytes, got {size}")
+        return np.fromfile(dump, dtype="<f4")
+
+
 def metrics(a: np.ndarray, b: np.ndarray):
-    diff = np.abs(a - b)
-    max_abs = float(np.max(diff))
-    mean_abs = float(np.mean(diff))
-    cos = float(np.dot(a.astype(np.float64), b.astype(np.float64)) / (
-        np.linalg.norm(a.astype(np.float64)) * np.linalg.norm(b.astype(np.float64))
-    ))
-    return max_abs, mean_abs, cos
+    if a.ndim != 1 or a.shape != b.shape or not a.size:
+        raise ValueError(f"Incompatible logit shapes: {a.shape} and {b.shape}")
+    for side, values in (("left", a), ("right", b)):
+        finite = np.isfinite(values)
+        if not finite.all():
+            raise ValueError(f"Nonfinite {side} logit at token {finite.argmin()}")
+
+    # Promote before subtraction and reduction: either can overflow FP32.
+    x, y = a.astype(np.float64), b.astype(np.float64)
+    diff = np.abs(x - y)
+    nx, ny = np.linalg.norm(x), np.linalg.norm(y)
+    if nx == 0 or ny == 0:
+        # Follow verify_train_ref.tensor_metrics for degenerate vectors.
+        cos = 1.0 if nx == ny else 0.0
+    else:
+        cos = float(np.dot(x, y) / (nx * ny))
+    return float(diff.max()), float(diff.mean()), cos
 
 
 def main():
@@ -403,8 +437,7 @@ def main():
             if args.think:
                 cmd.append("--think")
             proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            asm_logits = np.fromfile(dump_path, dtype="<f4")
-            assert asm_logits.shape == (model.vocab_size,), f"Bad logits shape {asm_logits.shape}"
+            asm_logits = read_logits(dump_path, model.vocab_size)
 
             # Parse prompt and gen token IDs from stderr
             asm_prompt_ids = None

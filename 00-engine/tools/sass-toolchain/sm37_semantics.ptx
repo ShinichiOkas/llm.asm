@@ -1,0 +1,668 @@
+// Semantic checks for the SM37 emulator (kepler_emu.py).
+//
+// Each kernel applies PTX operations, whose meaning the PTX ISA documents, to
+// one input element per thread and stores every result. test_kepler_emu.py
+// compiles this file with CUDA 11.4 ptxas (PTXAS_SM37), runs the SASS on the
+// emulator, and compares each result with NumPy's evaluation of the PTX.
+// A wrong reading of any SASS instruction ptxas chose shows up as a
+// difference. The test also checks that ptxas used the instructions each
+// kernel is meant to cover.
+//
+// FP32 arithmetic uses .rn so that ptxas does not fuse a multiply and an add.
+
+.version 7.4
+.target sm_37
+.address_size 64
+
+// Integer arithmetic, logic, shifts, comparisons and conversions.
+// out[i * 64 + k] = result k for a = a[i], b = b[i], c = c[i].
+.visible .entry int_ops(.param .u64 out, .param .u64 pa, .param .u64 pb, .param .u64 pc, .param .u32 k)
+{
+    .reg .pred %p<16>;
+    .reg .b32 %r<100>;
+    .reg .b64 %rd<20>;
+    .reg .f32 %f<4>;
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [pa];
+    ld.param.u64 %rd3, [pb];
+    ld.param.u64 %rd4, [pc];
+    ld.param.u32 %r90, [k];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.s32 %r4, %r1, %r2, %r3;
+    mul.wide.u32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd2, %rd5;
+    add.s64 %rd7, %rd3, %rd5;
+    add.s64 %rd8, %rd4, %rd5;
+    ld.global.u32 %r10, [%rd6];
+    ld.global.u32 %r11, [%rd7];
+    ld.global.u32 %r12, [%rd8];
+    mul.wide.u32 %rd9, %r4, 256;
+    add.s64 %rd10, %rd1, %rd9;
+
+    add.s32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+0], %r20;
+    sub.s32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+4], %r20;
+    mov.b64 %rd11, {%r10, %r11};
+    mov.b64 %rd12, {%r12, %r10};
+    add.s64 %rd13, %rd11, %rd12;
+    st.global.u64 [%rd10+8], %rd13;
+    sub.s64 %rd13, %rd11, %rd12;
+    st.global.u64 [%rd10+16], %rd13;
+    mad.lo.s32 %r20, %r10, %r11, %r12;
+    st.global.u32 [%rd10+24], %r20;
+    mad.hi.s32 %r20, %r10, %r11, %r12;
+    st.global.u32 [%rd10+28], %r20;
+    mad.hi.u32 %r20, %r10, %r11, %r12;
+    st.global.u32 [%rd10+32], %r20;
+    mul.hi.s32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+36], %r20;
+    mul.hi.u32 %r20, %r10, %r11;
+    mul.wide.s32 %rd13, %r10, %r11;
+    mov.b64 {%r50, %r51}, %rd13;
+    st.global.v2.u32 [%rd10+40], {%r20, %r50};
+    st.global.u32 [%rd10+48], %r51;
+    mul.wide.u32 %rd13, %r10, %r11;
+    mov.b64 {%r50, %r51}, %rd13;
+    st.global.u32 [%rd10+52], %r50;
+    st.global.u32 [%rd10+56], %r51;
+    and.b32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+60], %r20;
+    or.b32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+64], %r20;
+    xor.b32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+68], %r20;
+    not.b32 %r20, %r10;
+    st.global.u32 [%rd10+72], %r20;
+    not.b32 %r21, %r11;
+    and.b32 %r20, %r10, %r21;
+    st.global.u32 [%rd10+76], %r20;
+    and.b32 %r22, %r11, 63;
+    shl.b32 %r20, %r10, %r22;
+    st.global.u32 [%rd10+80], %r20;
+    shr.u32 %r20, %r10, %r22;
+    st.global.u32 [%rd10+84], %r20;
+    shr.s32 %r20, %r10, %r22;
+    st.global.u32 [%rd10+88], %r20;
+    shl.b32 %r20, %r10, 5;
+    st.global.u32 [%rd10+92], %r20;
+    shr.s32 %r20, %r10, 7;
+    st.global.u32 [%rd10+96], %r20;
+    shr.u32 %r20, %r10, 31;
+    st.global.u32 [%rd10+100], %r20;
+    shf.l.clamp.b32 %r20, %r10, %r11, 7;
+    st.global.u32 [%rd10+104], %r20;
+    shf.r.clamp.b32 %r20, %r10, %r11, 13;
+    st.global.u32 [%rd10+108], %r20;
+    popc.b32 %r20, %r10;
+    st.global.u32 [%rd10+112], %r20;
+    prmt.b32 %r20, %r10, %r11, 0x7531;
+    st.global.u32 [%rd10+116], %r20;
+    prmt.b32 %r20, %r10, %r11, 0x9810;
+    st.global.u32 [%rd10+120], %r20;
+    prmt.b32 %r20, %r10, %r11, 0x0f4e;
+    st.global.u32 [%rd10+124], %r20;
+    min.s32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+128], %r20;
+    max.s32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+132], %r20;
+    min.u32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+136], %r20;
+    max.u32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+140], %r20;
+    min.s32 %r20, %r10, 100;
+    st.global.u32 [%rd10+144], %r20;
+    max.u32 %r20, %r10, 0x7ffff;
+    st.global.u32 [%rd10+148], %r20;
+
+    // Comparisons: bit j of the result is comparison j.
+    setp.lt.s32 %p1, %r10, %r11;
+    selp.u32 %r30, 1, 0, %p1;
+    setp.le.s32 %p1, %r10, %r11;
+    selp.u32 %r31, 2, 0, %p1;
+    setp.gt.s32 %p1, %r10, %r11;
+    selp.u32 %r32, 4, 0, %p1;
+    setp.ge.s32 %p1, %r10, %r11;
+    selp.u32 %r33, 8, 0, %p1;
+    setp.eq.s32 %p1, %r10, %r11;
+    selp.u32 %r34, 16, 0, %p1;
+    setp.ne.s32 %p1, %r10, %r11;
+    selp.u32 %r35, 32, 0, %p1;
+    setp.lt.u32 %p1, %r10, %r11;
+    selp.u32 %r36, 64, 0, %p1;
+    setp.le.u32 %p1, %r10, %r11;
+    selp.u32 %r37, 128, 0, %p1;
+    setp.gt.u32 %p1, %r10, %r11;
+    selp.u32 %r38, 256, 0, %p1;
+    setp.ge.u32 %p1, %r10, %r11;
+    selp.u32 %r39, 512, 0, %p1;
+    setp.lt.s32 %p2, %r10, 0;
+    setp.gt.u32 %p3, %r11, 1000;
+    and.pred %p4, %p2, %p3;
+    selp.u32 %r40, 1024, 0, %p4;
+    or.pred %p4, %p2, %p3;
+    selp.u32 %r41, 2048, 0, %p4;
+    xor.pred %p4, %p2, %p3;
+    selp.u32 %r42, 4096, 0, %p4;
+    or.b32 %r20, %r30, %r31;
+    or.b32 %r20, %r20, %r32;
+    or.b32 %r20, %r20, %r33;
+    or.b32 %r20, %r20, %r34;
+    or.b32 %r20, %r20, %r35;
+    or.b32 %r20, %r20, %r36;
+    or.b32 %r20, %r20, %r37;
+    or.b32 %r20, %r20, %r38;
+    or.b32 %r20, %r20, %r39;
+    or.b32 %r20, %r20, %r40;
+    or.b32 %r20, %r20, %r41;
+    or.b32 %r20, %r20, %r42;
+    st.global.u32 [%rd10+152], %r20;
+
+    // Conversions.
+    cvt.rn.f32.s32 %f1, %r10;
+    st.global.f32 [%rd10+156], %f1;
+    cvt.rn.f32.u32 %f1, %r10;
+    st.global.f32 [%rd10+160], %f1;
+    cvt.rn.f32.s16 %f1, %r10;
+    st.global.f32 [%rd10+164], %f1;
+    cvt.rn.f32.u16 %f1, %r10;
+    st.global.f32 [%rd10+168], %f1;
+    cvt.rn.f32.s8 %f1, %r10;
+    st.global.f32 [%rd10+172], %f1;
+    cvt.rn.f32.u8 %f1, %r10;
+    st.global.f32 [%rd10+176], %f1;
+    shr.u32 %r21, %r10, 8;
+    cvt.rn.f32.s8 %f1, %r21;
+    st.global.f32 [%rd10+180], %f1;
+    shr.u32 %r21, %r10, 16;
+    cvt.rn.f32.u8 %f1, %r21;
+    st.global.f32 [%rd10+184], %f1;
+    mov.b32 %f2, %r12;
+    cvt.rzi.s32.f32 %r20, %f2;
+    st.global.u32 [%rd10+188], %r20;
+    cvt.rzi.u32.f32 %r20, %f2;
+    st.global.u32 [%rd10+192], %r20;
+
+    // Immediates, constants and scaled adds.
+    add.s32 %r20, %r10, 0x12345;
+    st.global.u32 [%rd10+196], %r20;
+    add.s32 %r20, %r10, 0x12345678;
+    st.global.u32 [%rd10+200], %r20;
+    and.b32 %r20, %r10, 0x0ff0f0ff;
+    st.global.u32 [%rd10+204], %r20;
+    shl.b32 %r21, %r10, 3;
+    add.s32 %r20, %r21, %r11;
+    st.global.u32 [%rd10+208], %r20;
+    sub.s32 %r20, %r90, %r10;
+    st.global.u32 [%rd10+212], %r20;
+    mul.lo.s32 %r20, %r10, 1000;
+    st.global.u32 [%rd10+216], %r20;
+    mul.lo.s32 %r20, %r10, %r11;
+    st.global.u32 [%rd10+220], %r20;
+    add.s32 %r20, %r10, %r90;
+    st.global.u32 [%rd10+224], %r20;
+    mul.lo.s32 %r20, %r10, %r90;
+    st.global.u32 [%rd10+228], %r20;
+    xor.b32 %r20, %r10, -2;
+    st.global.u32 [%rd10+232], %r20;
+    setp.ne.s32 %p5, %r11, %r90;
+    selp.b32 %r20, %r10, %r12, %p5;
+    st.global.u32 [%rd10+236], %r20;
+    // Launch geometry, read from cbuf0 and special registers.
+    mov.u32 %r20, %nctaid.x;
+    st.global.u32 [%rd10+240], %r20;
+    mov.u32 %r20, %nctaid.y;
+    mov.u32 %r21, %nctaid.z;
+    shl.b32 %r20, %r20, 16;
+    or.b32 %r20, %r20, %r21;
+    st.global.u32 [%rd10+244], %r20;
+    mov.u32 %r20, %ntid.y;
+    mov.u32 %r21, %ntid.z;
+    shl.b32 %r20, %r20, 16;
+    or.b32 %r20, %r20, %r21;
+    st.global.u32 [%rd10+248], %r20;
+    mov.u32 %r20, %laneid;
+    st.global.u32 [%rd10+252], %r20;
+    ret;
+}
+
+// Half to float, both halves, and bit-field inserts with constant fields.
+.visible .entry half_bits(.param .u64 out, .param .u64 pa, .param .u64 pb)
+{
+    .reg .b32 %r<16>;
+    .reg .b16 %h<4>;
+    .reg .f32 %f<4>;
+    .reg .b64 %rd<8>;
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [pa];
+    ld.param.u64 %rd3, [pb];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.s32 %r4, %r1, %r2, %r3;
+    mul.wide.u32 %rd4, %r4, 4;
+    add.s64 %rd5, %rd2, %rd4;
+    add.s64 %rd6, %rd3, %rd4;
+    ld.global.u32 %r10, [%rd5];
+    ld.global.u32 %r11, [%rd6];
+    mul.wide.u32 %rd4, %r4, 32;
+    add.s64 %rd7, %rd1, %rd4;
+    mov.b32 {%h1, %h2}, %r10;
+    cvt.f32.f16 %f1, %h1;
+    st.global.f32 [%rd7], %f1;
+    cvt.f32.f16 %f2, %h2;
+    st.global.f32 [%rd7+4], %f2;
+    bfi.b32 %r12, %r10, %r11, 2, 3;
+    st.global.u32 [%rd7+8], %r12;
+    bfi.b32 %r12, %r10, %r11, 0, 32;
+    st.global.u32 [%rd7+12], %r12;
+    bfi.b32 %r12, %r10, %r11, 31, 1;
+    st.global.u32 [%rd7+16], %r12;
+    bfi.b32 %r12, %r10, %r11, 12, 13;
+    st.global.u32 [%rd7+20], %r12;
+    bfi.b32 %r12, %r10, %r11, 0, 7;
+    st.global.u32 [%rd7+24], %r12;
+    ret;
+}
+
+// FP32 arithmetic, comparisons and the MUFU functions.
+// out[i * 64 + k] = result k for a = a[i], b = b[i], c = c[i].
+.visible .entry fp_ops(.param .u64 out, .param .u64 pa, .param .u64 pb, .param .u64 pc, .param .f32 k)
+{
+    .reg .pred %p<20>;
+    .reg .b32 %r<40>;
+    .reg .b64 %rd<20>;
+    .reg .f32 %f<60>;
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [pa];
+    ld.param.u64 %rd3, [pb];
+    ld.param.u64 %rd4, [pc];
+    ld.param.f32 %f40, [k];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.s32 %r4, %r1, %r2, %r3;
+    mul.wide.u32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd2, %rd5;
+    add.s64 %rd7, %rd3, %rd5;
+    add.s64 %rd8, %rd4, %rd5;
+    ld.global.f32 %f1, [%rd6];
+    ld.global.f32 %f2, [%rd7];
+    ld.global.f32 %f3, [%rd8];
+    mul.wide.u32 %rd9, %r4, 256;
+    add.s64 %rd10, %rd1, %rd9;
+
+    add.rn.f32 %f10, %f1, %f2;
+    st.global.f32 [%rd10+0], %f10;
+    sub.rn.f32 %f10, %f1, %f2;
+    st.global.f32 [%rd10+4], %f10;
+    mul.rn.f32 %f10, %f1, %f2;
+    st.global.f32 [%rd10+8], %f10;
+    fma.rn.f32 %f10, %f1, %f2, %f3;
+    st.global.f32 [%rd10+12], %f10;
+    neg.f32 %f11, %f1;
+    neg.f32 %f12, %f3;
+    fma.rn.f32 %f10, %f11, %f2, %f12;
+    st.global.f32 [%rd10+16], %f10;
+    add.rn.ftz.f32 %f10, %f1, %f2;
+    st.global.f32 [%rd10+20], %f10;
+    mul.rn.ftz.f32 %f10, %f1, %f2;
+    st.global.f32 [%rd10+24], %f10;
+    fma.rn.ftz.f32 %f10, %f1, %f2, %f3;
+    st.global.f32 [%rd10+28], %f10;
+    abs.f32 %f11, %f1;
+    abs.f32 %f12, %f2;
+    neg.f32 %f12, %f12;
+    add.rn.f32 %f10, %f11, %f12;
+    st.global.f32 [%rd10+32], %f10;
+    mul.rn.f32 %f10, %f1, 0f3F000000;
+    st.global.f32 [%rd10+36], %f10;
+    mul.rn.f32 %f10, %f1, 0f3F123456;
+    st.global.f32 [%rd10+40], %f10;
+    add.rn.f32 %f10, %f1, 0f3F800000;
+    st.global.f32 [%rd10+44], %f10;
+    fma.rn.f32 %f10, %f1, 0f40400000, %f3;
+    st.global.f32 [%rd10+48], %f10;
+    min.f32 %f10, %f1, %f2;
+    st.global.f32 [%rd10+52], %f10;
+    max.f32 %f10, %f1, %f2;
+    st.global.f32 [%rd10+56], %f10;
+    min.ftz.f32 %f10, %f1, %f2;
+    st.global.f32 [%rd10+60], %f10;
+    fma.rn.f32 %f10, %f1, %f2, %f40;
+    st.global.f32 [%rd10+64], %f10;
+    mul.rn.f32 %f10, %f1, %f40;
+    st.global.f32 [%rd10+68], %f10;
+    add.rn.f32 %f10, %f1, 0fC1200000;
+    st.global.f32 [%rd10+72], %f10;
+    abs.f32 %f10, %f1;
+    st.global.f32 [%rd10+76], %f10;
+    neg.f32 %f10, %f1;
+    st.global.f32 [%rd10+80], %f10;
+    setp.gt.f32 %p1, %f1, %f2;
+    selp.f32 %f10, %f1, %f3, %p1;
+    st.global.f32 [%rd10+84], %f10;
+
+    // Comparisons: bit j of the result is comparison j.
+    setp.lt.f32 %p1, %f1, %f2;
+    selp.u32 %r10, 1, 0, %p1;
+    setp.eq.f32 %p1, %f1, %f2;
+    selp.u32 %r11, 2, 0, %p1;
+    setp.le.f32 %p1, %f1, %f2;
+    selp.u32 %r12, 4, 0, %p1;
+    setp.gt.f32 %p1, %f1, %f2;
+    selp.u32 %r13, 8, 0, %p1;
+    setp.ne.f32 %p1, %f1, %f2;
+    selp.u32 %r14, 16, 0, %p1;
+    setp.ge.f32 %p1, %f1, %f2;
+    selp.u32 %r15, 32, 0, %p1;
+    setp.num.f32 %p1, %f1, %f2;
+    selp.u32 %r16, 64, 0, %p1;
+    setp.nan.f32 %p1, %f1, %f2;
+    selp.u32 %r17, 128, 0, %p1;
+    setp.ltu.f32 %p1, %f1, %f2;
+    selp.u32 %r18, 256, 0, %p1;
+    setp.equ.f32 %p1, %f1, %f2;
+    selp.u32 %r19, 512, 0, %p1;
+    setp.leu.f32 %p1, %f1, %f2;
+    selp.u32 %r20, 1024, 0, %p1;
+    setp.gtu.f32 %p1, %f1, %f2;
+    selp.u32 %r21, 2048, 0, %p1;
+    setp.neu.f32 %p1, %f1, %f2;
+    selp.u32 %r22, 4096, 0, %p1;
+    setp.geu.f32 %p1, %f1, %f2;
+    selp.u32 %r23, 8192, 0, %p1;
+    // ptxas 11.4 drops .ftz from setp.f32 for sm_37 (FSET without .FTZ, even
+    // with no setp.lt.f32 beside it), so .ftz comparisons cannot be checked
+    // through PTX.
+    setp.lt.f32 %p1, %f1, 0fBF800000;
+    selp.u32 %r24, 16384, 0, %p1;
+    setp.gt.f32 %p1, %f1, 0f00000000;
+    selp.u32 %r25, 32768, 0, %p1;
+    or.b32 %r30, %r10, %r11;
+    or.b32 %r30, %r30, %r12;
+    or.b32 %r30, %r30, %r13;
+    or.b32 %r30, %r30, %r14;
+    or.b32 %r30, %r30, %r15;
+    or.b32 %r30, %r30, %r16;
+    or.b32 %r30, %r30, %r17;
+    or.b32 %r30, %r30, %r18;
+    or.b32 %r30, %r30, %r19;
+    or.b32 %r30, %r30, %r20;
+    or.b32 %r30, %r30, %r21;
+    or.b32 %r30, %r30, %r22;
+    or.b32 %r30, %r30, %r23;
+    or.b32 %r30, %r30, %r24;
+    or.b32 %r30, %r30, %r25;
+    st.global.u32 [%rd10+88], %r30;
+
+    // MUFU, through the approximate PTX functions.
+    rcp.approx.ftz.f32 %f10, %f1;
+    st.global.f32 [%rd10+92], %f10;
+    rsqrt.approx.ftz.f32 %f10, %f1;
+    st.global.f32 [%rd10+96], %f10;
+    ex2.approx.ftz.f32 %f10, %f1;
+    st.global.f32 [%rd10+100], %f10;
+    lg2.approx.ftz.f32 %f10, %f1;
+    st.global.f32 [%rd10+104], %f10;
+    sin.approx.ftz.f32 %f10, %f1;
+    st.global.f32 [%rd10+108], %f10;
+    cos.approx.ftz.f32 %f10, %f1;
+    st.global.f32 [%rd10+112], %f10;
+    rcp.approx.f32 %f10, %f1;
+    st.global.f32 [%rd10+116], %f10;
+    rsqrt.approx.f32 %f10, %f1;
+    st.global.f32 [%rd10+120], %f10;
+    ex2.approx.f32 %f10, %f1;
+    st.global.f32 [%rd10+124], %f10;
+    lg2.approx.f32 %f10, %f1;
+    st.global.f32 [%rd10+128], %f10;
+    ret;
+}
+
+// Loads and stores of every size, global and shared, around a barrier.
+// in: 64 bytes per thread; out: 64 bytes per thread.
+.visible .entry mem_ops(.param .u64 out, .param .u64 in)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<60>;
+    .reg .b64 %rd<20>;
+    .reg .b16 %h<4>;
+    .shared .align 16 .b8 sm[4096];
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [in];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.s32 %r4, %r1, %r2, %r3;
+    mul.wide.u32 %rd5, %r4, 64;
+    add.s64 %rd6, %rd2, %rd5;
+    add.s64 %rd7, %rd1, %rd5;
+    ld.global.u8 %r10, [%rd6+1];
+    ld.global.s8 %r11, [%rd6+2];
+    ld.global.u16 %r12, [%rd6+4];
+    ld.global.s16 %r13, [%rd6+6];
+    ld.global.u32 %r14, [%rd6+8];
+    ld.global.v2.u32 {%r15, %r16}, [%rd6+16];
+    ld.global.v4.u32 {%r17, %r18, %r19, %r20}, [%rd6+32];
+    ld.global.nc.u8 %r21, [%rd6+3];
+    ld.global.nc.s16 %r22, [%rd6+10];
+    ld.global.nc.v2.u32 {%r23, %r24}, [%rd6+24];
+    ld.global.nc.v4.u32 {%r25, %r26, %r27, %r28}, [%rd6+48];
+    ld.global.u64 %rd8, [%rd6+56];
+
+    // Through shared memory: each thread stores its values, then reads its
+    // neighbour's (tid + 1, wrapping within the block) after the barrier.
+    mul.lo.s32 %r5, %r3, 64;
+    mov.u32 %r6, sm;
+    add.s32 %r7, %r6, %r5;
+    st.shared.u8 [%r7+1], %r10;
+    st.shared.u16 [%r7+2], %r11;
+    st.shared.u32 [%r7+4], %r12;
+    st.shared.v2.u32 [%r7+8], {%r13, %r14};
+    st.shared.v4.u32 [%r7+16], {%r15, %r16, %r17, %r18};
+    st.shared.u32 [%r7+32], %r19;
+    st.shared.u64 [%r7+40], %rd8;
+    bar.sync 0;
+    add.s32 %r8, %r3, 1;
+    setp.ge.u32 %p1, %r8, %r2;
+    selp.u32 %r8, 0, %r8, %p1;
+    mul.lo.s32 %r8, %r8, 64;
+    add.s32 %r9, %r6, %r8;
+    ld.shared.u8 %r30, [%r9+1];
+    ld.shared.s16 %r31, [%r9+2];
+    ld.shared.u32 %r32, [%r9+4];
+    ld.shared.v2.u32 {%r33, %r34}, [%r9+8];
+    ld.shared.v4.u32 {%r35, %r36, %r37, %r38}, [%r9+16];
+    ld.shared.u32 %r39, [%r9+32];
+    ld.shared.u64 %rd9, [%r9+40];
+
+    st.global.u8 [%rd7+0], %r30;
+    st.global.u8 [%rd7+1], %r21;
+    st.global.u16 [%rd7+2], %r31;
+    st.global.u32 [%rd7+4], %r32;
+    st.global.v2.u32 [%rd7+8], {%r33, %r34};
+    st.global.v4.u32 [%rd7+16], {%r35, %r36, %r37, %r38};
+    st.global.u32 [%rd7+32], %r39;
+    st.global.u16 [%rd7+36], %r22;
+    st.global.u16 [%rd7+38], %r11;
+    st.global.v2.u32 [%rd7+40], {%r23, %r24};
+    st.global.u64 [%rd7+48], %rd9;
+    add.s32 %r40, %r25, %r26;
+    add.s32 %r40, %r40, %r27;
+    add.s32 %r40, %r40, %r28;
+    add.s32 %r40, %r40, %r20;
+    st.global.u32 [%rd7+56], %r40;
+    st.global.u32 [%rd7+60], %r10;
+    ret;
+}
+
+// Warp shuffles: every mode, with immediate and register lane operands and
+// widths 32, 16 and 8. out[i * 32 + k] = value k, then the predicates.
+.visible .entry shfl_ops(.param .u64 out, .param .u64 in)
+{
+    .reg .pred %p<20>;
+    .reg .b32 %r<60>;
+    .reg .b64 %rd<10>;
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [in];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.s32 %r4, %r1, %r2, %r3;
+    mul.wide.u32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd2, %rd5;
+    ld.global.u32 %r10, [%rd6];
+    and.b32 %r11, %r10, 31;
+    mul.wide.u32 %rd7, %r4, 128;
+    add.s64 %rd8, %rd1, %rd7;
+
+    shfl.up.b32 %r20|%p1, %r10, 1, 0;
+    shfl.up.b32 %r21|%p2, %r10, 3, 0x1000;
+    shfl.up.b32 %r22|%p3, %r10, %r11, 0x1800;
+    shfl.down.b32 %r23|%p4, %r10, 1, 0x1f;
+    shfl.down.b32 %r24|%p5, %r10, 17, 0x1f;
+    shfl.down.b32 %r25|%p6, %r10, 3, 0x101f;
+    shfl.down.b32 %r26|%p7, %r10, %r11, 0x181f;
+    shfl.bfly.b32 %r27|%p8, %r10, 1, 0x1f;
+    shfl.bfly.b32 %r28|%p9, %r10, 16, 0x1f;
+    shfl.bfly.b32 %r29|%p10, %r10, 5, 0x101f;
+    shfl.bfly.b32 %r30|%p11, %r10, %r11, 0x181f;
+    shfl.idx.b32 %r31|%p12, %r10, 0, 0x1f;
+    shfl.idx.b32 %r32|%p13, %r10, 21, 0x1f;
+    shfl.idx.b32 %r33|%p14, %r10, 6, 0x101f;
+    shfl.idx.b32 %r34|%p15, %r10, %r11, 0x181f;
+    st.global.v4.u32 [%rd8+0], {%r20, %r21, %r22, %r23};
+    st.global.v4.u32 [%rd8+16], {%r24, %r25, %r26, %r27};
+    st.global.v4.u32 [%rd8+32], {%r28, %r29, %r30, %r31};
+    st.global.v2.u32 [%rd8+48], {%r32, %r33};
+    st.global.u32 [%rd8+56], %r34;
+    selp.u32 %r40, 1, 0, %p1;
+    selp.u32 %r41, 2, 0, %p2;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 4, 0, %p3;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 8, 0, %p4;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 16, 0, %p5;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 32, 0, %p6;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 64, 0, %p7;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 128, 0, %p8;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 256, 0, %p9;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 512, 0, %p10;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 1024, 0, %p11;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 2048, 0, %p12;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 4096, 0, %p13;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 8192, 0, %p14;
+    or.b32 %r40, %r40, %r41;
+    selp.u32 %r41, 16384, 0, %p15;
+    or.b32 %r40, %r40, %r41;
+    st.global.u32 [%rd8+60], %r40;
+    ret;
+}
+
+// Control flow: loops with data-dependent trip counts, nested branches, and
+// threads that exit before a barrier the others wait at.
+// out[i * 4 + 0] = loop result, [1] = branch result, [2] = neighbour's value
+// read through shared memory after the barrier (0 if the neighbour exited
+// or is outside the block), [3] = 1 if the thread got past the barrier.
+.visible .entry flow(.param .u64 out, .param .u64 in)
+{
+    .reg .pred %p<10>;
+    .reg .b32 %r<40>;
+    .reg .b64 %rd<10>;
+    .shared .align 4 .b32 vals[256];
+    .shared .align 4 .b32 here[256];
+
+    ld.param.u64 %rd1, [out];
+    ld.param.u64 %rd2, [in];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.s32 %r4, %r1, %r2, %r3;
+    mul.wide.u32 %rd5, %r4, 4;
+    add.s64 %rd6, %rd2, %rd5;
+    ld.global.u32 %r10, [%rd6];
+    mul.wide.u32 %rd7, %r4, 16;
+    add.s64 %rd8, %rd1, %rd7;
+
+    // Clear this thread's shared slots, then make them visible.
+    shl.b32 %r5, %r3, 2;
+    mov.u32 %r6, vals;
+    add.s32 %r6, %r6, %r5;
+    mov.u32 %r7, here;
+    add.s32 %r7, %r7, %r5;
+    mov.u32 %r8, 0;
+    st.shared.u32 [%r6], %r8;
+    st.shared.u32 [%r7], %r8;
+    bar.sync 0;
+
+    // Loop: n = in & 15 iterations of x = x * 3 + i, with a break when x has
+    // bit 10 set.
+    and.b32 %r11, %r10, 15;
+    mov.u32 %r12, 1;
+    mov.u32 %r13, 0;
+LOOP:
+    setp.ge.u32 %p1, %r13, %r11;
+    @%p1 bra LOOP_END;
+    mad.lo.s32 %r12, %r12, 3, %r13;
+    and.b32 %r14, %r12, 1024;
+    setp.ne.s32 %p2, %r14, 0;
+    @%p2 bra LOOP_END;
+    add.s32 %r13, %r13, 1;
+    bra LOOP;
+LOOP_END:
+    st.global.u32 [%rd8+0], %r12;
+
+    // Nested branches on bits 4 and 5 of the input.
+    and.b32 %r15, %r10, 16;
+    setp.eq.s32 %p3, %r15, 0;
+    @%p3 bra ELSE1;
+    and.b32 %r16, %r10, 32;
+    setp.eq.s32 %p4, %r16, 0;
+    @%p4 bra ELSE2;
+    mov.u32 %r17, 0x111;
+    bra JOIN2;
+ELSE2:
+    mov.u32 %r17, 0x222;
+JOIN2:
+    bra JOIN1;
+ELSE1:
+    mov.u32 %r17, 0x333;
+JOIN1:
+    st.global.u32 [%rd8+4], %r17;
+
+    // Threads whose input has bit 6 set leave before the barrier.
+    and.b32 %r18, %r10, 64;
+    setp.ne.s32 %p5, %r18, 0;
+    @%p5 bra DONE;
+    st.shared.u32 [%r6], %r10;
+    mov.u32 %r19, 1;
+    st.shared.u32 [%r7], %r19;
+    bar.sync 0;
+    add.s32 %r20, %r3, 1;
+    setp.ge.u32 %p6, %r20, %r2;
+    mov.u32 %r21, 0;
+    @%p6 bra STORE;
+    ld.shared.u32 %r21, [%r6+4];
+STORE:
+    st.global.u32 [%rd8+8], %r21;
+    st.global.u32 [%rd8+12], %r19;
+DONE:
+    ret;
+}

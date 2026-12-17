@@ -1,0 +1,58 @@
+# Native Apple Silicon CLI. Use the same Q8_0 and attention sources as Linux.
+OUT := build/macos
+FLAGS := -arch arm64 -Wa,-defsym,DARWIN=1
+ifeq ($(DOTPROD),1)
+OUT := $(OUT)/dotprod
+FLAGS += -march=armv8.2-a+dotprod -Wa,-defsym,DOTPROD=1
+endif
+ifeq ($(THREADS),1)
+OUT := $(OUT)/threads
+FLAGS += -Wa,-defsym,THREADS=1 -Wa,-defsym,DARWIN_THREADS=1
+endif
+vpath %.S ../../shared/arm64
+OBJECTS := main syscalls transformer attention math matmul
+ifeq ($(Q4),1)
+ifeq ($(PREFILL),1)
+$(error The Q4_0 row layout requires single-token projections)
+endif
+OUT := $(OUT)/q4
+FLAGS += -Wa,-defsym,Q4=1
+OBJECTS += q4
+endif
+ifeq ($(PREFILL),1)
+OUT := $(OUT)/prefill
+FLAGS += -Wa,-defsym,PREFILL=1
+OBJECTS += prefill
+endif
+.PHONY: all smoke
+ifeq ($(TEXT),1)
+OUT := $(OUT)/text
+FLAGS += -Wa,-defsym,TEXT=1
+OBJECTS += text
+endif
+
+all: $(OUT)/asm-llm
+
+$(OUT):
+	mkdir -p $@
+
+$(OUT)/%.o: %.S constants.inc | $(OUT)
+	xcrun clang $(FLAGS) -x assembler -c -o $@ $<
+
+$(OUT)/asm-llm: $(OBJECTS:%=$(OUT)/%.o)
+	xcrun clang -arch arm64 -nostdlib -Wl,-e,_main -o $@ $^ -lSystem
+
+smoke: $(OUT)/asm-llm
+	cd ../.. && python3 01-qwen3-inference/arm64/test_parity.py --smoke 01-qwen3-inference/arm64/$<
+
+# Apple ld does not provide GNU --wrap. Only the test entry point
+# redirects the first argmax call to the existing logits probe.
+$(OUT)/probe.o: main.S constants.inc | $(OUT)
+	xcrun clang $(FLAGS) -Wa,-defsym,DARWIN_TEST_LOGITS=1 -x assembler -c -o $@ $<
+
+$(OUT)/test_logits: $(OUT)/probe.o $(OUT)/test_logits.o $(filter-out $(OUT)/main.o,$(OBJECTS:%=$(OUT)/%.o))
+	xcrun clang -arch arm64 -nostdlib -Wl,-e,_main -o $@ $^ -lSystem
+
+ifeq ($(THREADS),1)
+$(OUT)/asm-llm $(OUT)/test_logits: $(OUT)/darwin_workers.o
+endif

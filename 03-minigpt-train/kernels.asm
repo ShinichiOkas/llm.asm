@@ -1422,16 +1422,16 @@ ce_worker:
     inc     rcx
     jmp     .exp1_lp
 .exp_done:
-    ; loss_n = max_val + log_f64(sum_exp) - target_logit
+    ; Cancel the shared logit offset before adding log(sum_exp), so it cannot round away.
     ; Save max_val (xmm6) and sum_exp (xmm7) across log_f64 (clobbers xmm0..xmm4, rax, rcx, rdx)
     vcvtss2sd xmm0, xmm0, xmm7
     vmovss  [rsp + 32], xmm6            ; save max
     vmovss  [rsp + 36], xmm7            ; save sum_exp
     call    log_f64                     ; xmm0 = ln(sum_exp) in f64
     vcvtss2sd xmm1, xmm1, [rsp + 32]    ; max in f64
-    vaddsd  xmm0, xmm0, xmm1
-    vcvtss2sd xmm1, xmm1, [rsp + 24]    ; target_logit in f64
-    vsubsd  xmm0, xmm0, xmm1            ; loss_n in f64
+    vcvtss2sd xmm2, xmm2, [rsp + 24]    ; target_logit in f64
+    vsubsd  xmm1, xmm1, xmm2
+    vaddsd  xmm0, xmm0, xmm1            ; loss_n in f64
     vcvtsd2ss xmm0, xmm0, xmm0
     mov     rbp, [rsp + 0]
     mov     rax, [rbp + 8]

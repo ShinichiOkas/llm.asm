@@ -7,8 +7,9 @@
 ; to stdout:
 ;   stdin : [64 floats for exp] [64 floats for sincos] [128 floats x + 128 floats w for rmsnorm]
 ;           [64 floats gate + 64 floats up for silu_mul]
-;           [64 floats x_vec + 8x64 Q8_0 v1 fp32-scale rows (8*72=576B)
-;            + 8x64 Q8_0 v2 fp16-scale rows (8*68=544B)]
+;           [160 floats x_vec + 8x160 Q8_0 v1 fp32-scale rows (8*180=1440B)
+;            + 8x160 Q8_0 v2 fp16-scale rows (8*170=1360B)]
+;           K = 160 = one 128-byte 4-block body plus one 32-byte tail block
 ;   stdout: [64 exp_out] [64 sin_out] [64 cos_out] [64 rope_inv_freq f64 (512B)]
 ;           [128 rmsnorm_out] [64 silu_out] [8 matmul_v1_out] [8 matmul_v2_out]
 ; ============================================================================
@@ -22,7 +23,7 @@ default rel
 %define FAST_Q8 1
 %endif
 
-%define IN_TOTAL_BYTES (2304 + 576 + 544)
+%define IN_TOTAL_BYTES (2048 + 640 + 1440 + 1360)
 
 extern sys_write_all
 extern sys_exit_group
@@ -124,29 +125,45 @@ _start:
     mov     rdx, 64
     call    silu_mul_avx2
 
-    ; 6. matmul_q8_0_range (8 rows x 64 cols): v1 fp32 scales + v2 fp16 scales
+    ; 6. matmul_q8_0_range (8 rows x 160 cols): v1 fp32 scales + v2 fp16 scales
 %if FAST_Q8
     lea     rdi, [rel in_mm_x]
-    mov     rsi, 64
+    mov     rsi, 160
     call    quantize_x_q8_0
 %endif
     xor     edi, edi
     call    matmul_set_fp16
+    ; rows 0..5 then 5..8: FAST_Q8=0 runs its 4-row body and its 1-row tail
     lea     rdi, [rel in_mm_w]
     lea     rsi, [rel in_mm_x]
     lea     rdx, [rel out_mm]
-    mov     rcx, 64             ; K
+    mov     rcx, 160            ; K
     xor     r8d, r8d            ; r0 = 0
+    mov     r9,  5              ; r1 = 5
+    call    matmul_q8_0_range
+    lea     rdi, [rel in_mm_w]
+    lea     rsi, [rel in_mm_x]
+    lea     rdx, [rel out_mm]
+    mov     rcx, 160            ; K
+    mov     r8,  5              ; r0 = 5
     mov     r9,  8              ; r1 = 8
     call    matmul_q8_0_range
 
     mov     edi, 1
     call    matmul_set_fp16
+    ; rows 0..5 then 5..8: FAST_Q8=0 runs its 4-row body and its 1-row tail
     lea     rdi, [rel in_mm_w16]
     lea     rsi, [rel in_mm_x]
     lea     rdx, [rel out_mm16]
-    mov     rcx, 64             ; K
+    mov     rcx, 160            ; K
     xor     r8d, r8d            ; r0 = 0
+    mov     r9,  5              ; r1 = 5
+    call    matmul_q8_0_range
+    lea     rdi, [rel in_mm_w16]
+    lea     rsi, [rel in_mm_x]
+    lea     rdx, [rel out_mm16]
+    mov     rcx, 160            ; K
+    mov     r8,  5              ; r0 = 5
     mov     r9,  8              ; r1 = 8
     call    matmul_q8_0_range
 
@@ -208,9 +225,9 @@ in_rms_x: resb 512              ; 128 f32
 in_rms_w: resb 512              ; 128 f32
 in_gate:  resb 256              ; 64 f32
 in_up:    resb 256              ; 64 f32
-in_mm_x:  resb 256              ; 64 f32
-in_mm_w:  resb 576              ; 8 * (64 + 8) v1 fp32 scales
-in_mm_w16: resb 544             ; 8 * (64 + 4) v2 fp16 scales
+in_mm_x:  resb 640              ; 160 f32
+in_mm_w:  resb 1440             ; 8 * (160 + 20) v1 fp32 scales
+in_mm_w16: resb 1360            ; 8 * (160 + 10) v2 fp16 scales
 
 alignb 64
 out_exp:  resb 256

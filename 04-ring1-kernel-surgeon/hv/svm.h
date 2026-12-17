@@ -172,8 +172,9 @@ bool guest_gva_to_gpa(uint64_t guest_cr3, uint64_t gva, uint64_t *gpa_out);
 bool guest_read_gva(uint64_t guest_cr3, uint64_t gva, void *dst, size_t len);
 bool guest_write_gva(uint64_t guest_cr3, uint64_t gva, const void *src, size_t len);
 
-// x86-64 Instruction Length Decoder
+// x86-64 Instruction Length Decoder & Patch Validator
 int x86_decode_len(const uint8_t *code, int max_len);
+bool surgeon_validate_patch_bytes(const uint8_t *patch, int plen, int expected_len);
 
 // Surgeon Patch Engine (Stage 1 deterministic -> Stage 2 LLM hook)
 typedef struct {

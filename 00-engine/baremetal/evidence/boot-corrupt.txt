@@ -1,0 +1,5 @@
+BdsDxe: loading Boot0001 "UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:02.0-1" from PciRoot(0x0)/Pci(0x2,0x0)/USB(0x0,0x0)
+BdsDxe: starting Boot0001 "UEFI QEMU QEMU USB HARDDRIVE 1-0000:00:02.0-1" from PciRoot(0x0)/Pci(0x2,0x0)/USB(0x0,0x0)
+M0 EFI x64 / boot-device filesystem
+DIR64 checked, loaded image base=000000007E304000
+Payload CRC32 mismatch, observed=000000005E65DFB5 expected=000000002E1495B4

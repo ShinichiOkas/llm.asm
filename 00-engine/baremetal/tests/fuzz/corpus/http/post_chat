@@ -1,0 +1,7 @@
+POST /v1/chat/completions HTTP/1.1
+Host: 10.0.0.1:8080
+Authorization: Bearer 0123456789abcdef0123456789abcdef
+Content-Type: application/json
+Content-Length: 60
+
+{"messages":[{"role":"user","content":"hi"}],"max_tokens":8}

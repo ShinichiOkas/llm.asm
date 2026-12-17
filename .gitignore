@@ -1,3 +1,4 @@
+.DS_Store
 .env
 *.o
 *.bin
@@ -9,6 +10,7 @@
 *.r1m
 *.sqlite*
 build/
+00-engine/bin/
 runs/
 models/
 data/

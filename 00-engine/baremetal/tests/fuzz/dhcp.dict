@@ -1,0 +1,9 @@
+# DHCP magic cookie + common option codes/values
+cookie="\x63\x82\x53\x63"
+msgtype_offer="\x35\x01\x02"
+msgtype_ack="\x35\x01\x05"
+opt_subnet="\x01\x04"
+opt_router="\x03\x04"
+opt_serverid="\x36\x04"
+opt_end="\xff"
+opt_pad="\x00"

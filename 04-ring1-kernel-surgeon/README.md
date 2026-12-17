@@ -124,5 +124,6 @@ python3 training/grpo_minicpm5.py --dry-run
 python3 training/eval_model.py --model-path runs/grpo-minicpm5-2b/merged --tag grpo --split test --out-json runs/eval_grpo_test.json
 
 # 5. Launch TensorBoard (:6006) + Live Web Dashboard (:8780)
+#    Dashboard binds to 127.0.0.1 by default; pass DASH_HOST=0.0.0.0 (or HOST_ADDR=0.0.0.0) for remote access.
 ./scripts/run_dashboard.sh
 ```

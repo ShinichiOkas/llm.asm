@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit-test pure x86-64 assembly math & Q8_0 matmul kernels against Python/NumPy."""
+"""Unit-test pure assembly math & Q8_0 matmul kernels against Python/NumPy."""
 
 import math
 import subprocess
@@ -8,7 +8,7 @@ import numpy as np
 
 
 def main():
-    bin_path = sys.argv[1] if len(sys.argv) > 1 else "build/test_math"
+    command = sys.argv[1:] or ["build/test_math"]
     rng = np.random.default_rng(12345)
 
     # 1. expf inputs: cover [-100, +20] including edge cases, negatives, zeros, large neg
@@ -34,18 +34,20 @@ def main():
     ])
     in_up = rng.normal(0.0, 2.0, size=64).astype(np.float32)
 
-    # 5. matmul Q8_0 (8 rows x 64 cols): v1 fp32 scales + v2 fp16 scales
-    in_mm_x = rng.normal(0.0, 1.5, size=64).astype(np.float32)
-    w_f32 = rng.normal(0.0, 0.5, size=(8, 64)).astype(np.float32)
-    wb = w_f32.reshape(8, 2, 32)
+    # 5. matmul Q8_0 (8 rows x 160 cols): v1 fp32 scales + v2 fp16 scales
+    #    K = 160 runs one 128-byte 4-block body and one 32-byte tail block
+    K, NB = 160, 5
+    in_mm_x = rng.normal(0.0, 1.5, size=K).astype(np.float32)
+    w_f32 = rng.normal(0.0, 0.5, size=(8, K)).astype(np.float32)
+    wb = w_f32.reshape(8, NB, 32)
     ws = (np.max(np.abs(wb), axis=2) / np.float32(127.0)).astype(np.float32)
     wq = np.clip(np.rint(wb / ws[:, :, None]), -127, 127).astype(np.int8)
-    in_mm_w = np.concatenate([wq.reshape(8, 64).view(np.uint8), ws.astype("<f4").view(np.uint8).reshape(8, 8)], axis=1).tobytes()
+    in_mm_w = np.concatenate([wq.reshape(8, K).view(np.uint8), ws.astype("<f4").view(np.uint8).reshape(8, NB * 4)], axis=1).tobytes()
 
     ws16 = ws.astype(np.float16)
     ws16_f32 = ws16.astype(np.float32)
     wq16 = np.clip(np.rint(wb / ws16_f32[:, :, None]), -127, 127).astype(np.int8)
-    in_mm_w16 = np.concatenate([wq16.reshape(8, 64).view(np.uint8), ws16.astype("<f2").view(np.uint8).reshape(8, 4)], axis=1).tobytes()
+    in_mm_w16 = np.concatenate([wq16.reshape(8, K).view(np.uint8), ws16.astype("<f2").view(np.uint8).reshape(8, NB * 2)], axis=1).tobytes()
 
     payload = (
         in_exp.tobytes()
@@ -59,7 +61,7 @@ def main():
         + in_mm_w16
     )
 
-    proc = subprocess.run([bin_path], input=payload, capture_output=True, check=True)
+    proc = subprocess.run(command, input=payload, capture_output=True, check=True)
     raw = proc.stdout
 
     off = 0
@@ -102,7 +104,7 @@ def main():
     ], dtype=np.float64)
     rel_silu = np.max(np.abs(out_silu.astype(np.float64) - ref_silu) / np.maximum(np.abs(ref_silu), 1.0))
 
-    xb = in_mm_x.reshape(2, 32).astype(np.float32)
+    xb = in_mm_x.reshape(NB, 32).astype(np.float32)
     ref_mm_f32 = np.sum(np.einsum("mnb,nb->mn", wq.astype(np.float32), xb) * ws, axis=1).astype(np.float32)
     ref_mm16_f32 = np.sum(np.einsum("mnb,nb->mn", wq16.astype(np.float32), xb) * ws16_f32, axis=1).astype(np.float32)
 
