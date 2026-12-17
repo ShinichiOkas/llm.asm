@@ -15,15 +15,17 @@ try {
     New-Item -ItemType Directory -Force $ObjDir | Out-Null
 
     Write-Host "[1/4] Assembling pure x86-64 AVX2+FMA+F16C inference engine + Win64 bridge (NASM)..."
-    $nasmCmd = @(
-        "set -e",
-        "mkdir -p build/win-server",
-        "nasm -f win64 -DBARE_METAL -DFAST_Q8=1 -Ishared/ shared/math.asm -o build/win-server/math.obj",
-        "nasm -f win64 -DBARE_METAL -DFAST_Q8=1 -Ishared/ shared/matmul.asm -o build/win-server/matmul.obj",
-        "nasm -f win64 -DBARE_METAL -DFAST_Q8=1 -Ishared/ shared/tokenizer.asm -o build/win-server/tokenizer.obj",
-        "nasm -f win64 -DBARE_METAL -DFAST_Q8=1 -Ishared/ shared/transformer.asm -o build/win-server/transformer.obj",
-        "nasm -f win64 -Ishared/ win-server/win_bridge.asm -o build/win-server/win_bridge.obj"
-    ) -join " && "
+    # Engine modules of shared/ (bare-metal flavour: no Linux syscalls; the
+    # Win64 bridge supplies sys_mmap_anon / sys_munmap / tp_* callbacks).
+    # The bridge reads g_ctx offsets from constants.inc, so it gets the same defines.
+    $AsmDefs = "-f win64 -DBARE_METAL -DFAST_Q8=1 -Ishared/"
+    $AsmMods = @("math", "matmul", "tokenizer", "transformer", "pretok")
+    $nasmLines = @("set -e", "mkdir -p build/win-server")
+    foreach ($m in $AsmMods) {
+        $nasmLines += "nasm $AsmDefs shared/$m.asm -o build/win-server/$m.obj"
+    }
+    $nasmLines += "nasm $AsmDefs win-server/win_bridge.asm -o build/win-server/win_bridge.obj"
+    $nasmCmd = $nasmLines -join " && "
     wsl -d Ubuntu --cd $RepoRoot -- bash -c $nasmCmd
     if ($LASTEXITCODE -ne 0) { throw "NASM assembly failed" }
 
@@ -34,10 +36,14 @@ try {
     if (-not $vsPath) { throw "Visual Studio VC x64 tools not found." }
     $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
     if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
+    # vcvars64.bat calls vswhere.exe by name; put its folder on PATH to silence
+    # "'vswhere.exe' is not recognized".
+    $env:PATH = (Split-Path $vswhere) + ";" + $env:PATH
 
     Write-Host "[3/4] Compiling & linking compact Windows native build\llm-serv.exe..."
+    $AsmObjs = ($AsmMods | ForEach-Object { "build\win-server\$_.obj" }) -join " "
     $BaseExe = Join-Path $RepoRoot "build\llm-serv.exe"
-    $clCmd = "`"$vcvars`" >nul && cl /nologo /utf-8 /O1 /Os /MT /W3 /GS- /Fobuild\win-server\ win-server\server.c build\win-server\win_bridge.obj build\win-server\math.obj build\win-server\matmul.obj build\win-server\tokenizer.obj build\win-server\transformer.obj /Fe:`"$BaseExe`" /link /OPT:REF /OPT:ICF /SUBSYSTEM:CONSOLE ws2_32.lib synchronization.lib"
+    $clCmd = "`"$vcvars`" >nul && cl /nologo /utf-8 /O1 /Os /MT /W3 /GS- /Fobuild\win-server\ win-server\server.c build\win-server\win_bridge.obj $AsmObjs /Fe:`"$BaseExe`" /link /OPT:REF /OPT:ICF /SUBSYSTEM:CONSOLE ws2_32.lib synchronization.lib"
     cmd /c $clCmd
     if ($LASTEXITCODE -ne 0) { throw "MSVC compile/link failed" }
 

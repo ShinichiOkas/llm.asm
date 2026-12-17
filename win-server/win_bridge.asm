@@ -1,9 +1,11 @@
 ; ============================================================================
 ; win_bridge.asm — Win64 x64 ABI <-> System V AMD64 ABI bridge for llm.asm
 ;
-; Allows linking unmodified shared/{math,matmul,tokenizer,transformer}.asm
+; Allows linking unmodified shared/{math,matmul,tokenizer,transformer,pretok}.asm
 ; (assembled with: nasm -f win64 -DBARE_METAL -DFAST_Q8=1) directly into a
 ; native Windows x64 PE executable with zero runtime overhead.
+; Assemble this file with the same defines: constants.inc picks the g_ctx
+; layout from them.
 ; ============================================================================
 
 bits 64
@@ -16,11 +18,15 @@ extern g_ctx
 extern model_init
 extern model_free
 extern transformer_forward
+extern transformer_prefill
+extern kv_reserve
+extern kv_trim
 extern tok_encode_bpe
+extern pretok_next
 extern argmax_f32
 extern sample_top_p
 extern quantize_x_q8_0
-extern matmul_q8_0_range
+extern matmul_q8_0_range_any
 extern gqa_attn_range
 
 ; --- Symbols from server.c (Win64 x64 ABI) ---
@@ -33,13 +39,17 @@ extern win_tp_gqa_attn
 global asm_model_init
 global asm_model_free
 global asm_transformer_forward
+global asm_transformer_prefill
+global asm_kv_reserve
+global asm_kv_trim
 global asm_tok_encode_bpe
+global asm_pretok_next
 global asm_tok_get_piece
 global asm_ctx_get_info
 global asm_argmax_f32
 global asm_sample_top_p
 global asm_quantize_x_q8_0
-global asm_matmul_q8_0_range
+global asm_matmul_q8_0_range_any
 global asm_gqa_attn_range
 
 ; --- Exports for shared/*.asm (System V AMD64 ABI) ---
@@ -120,7 +130,35 @@ asm_transformer_forward:
     call    transformer_forward
     LEAVE_SYSV
 
-; uint64_t asm_tok_encode_bpe(const uint8_t *text, uint64_t len, uint32_t *out, uint64_t max_toks)
+; void asm_transformer_prefill(const uint32_t *tokens, uint64_t n, uint64_t pos0)
+; Batched prefill (chunks of g_prefill_batch tokens) with logits of the last token.
+asm_transformer_prefill:
+    ENTER_SYSV
+    mov     rdi, rcx
+    mov     rsi, rdx
+    mov     rdx, r8
+    call    transformer_prefill
+    LEAVE_SYSV
+
+; int64_t asm_kv_reserve(uint64_t n_tokens)  -> 0 ok, -1 out of memory
+; Bare-metal paged KV cache: positions [0, n_tokens) must be backed before a
+; forward pass writes them.
+asm_kv_reserve:
+    ENTER_SYSV
+    mov     rdi, rcx
+    call    kv_reserve
+    LEAVE_SYSV
+
+; void asm_kv_trim(uint64_t n_tokens)
+asm_kv_trim:
+    ENTER_SYSV
+    mov     rdi, rcx
+    call    kv_trim
+    LEAVE_SYSV
+
+; int64_t asm_tok_encode_bpe(const uint8_t *text, uint64_t len, uint32_t *out, uint64_t max_toks)
+; Returns the token count, or TOK_TOO_LONG (-1). BARE_METAL build: give
+; max_toks >= len, or the scan path drops the bytes past max_toks.
 asm_tok_encode_bpe:
     ENTER_SYSV
     mov     rdi, rcx
@@ -128,6 +166,15 @@ asm_tok_encode_bpe:
     mov     rdx, r8
     mov     rcx, r9
     call    tok_encode_bpe
+    LEAVE_SYSV
+
+; uint64_t asm_pretok_next(const uint8_t *text, uint64_t len)  (len > 0)
+; Bytes of the first piece of the Qwen regex pre-tokenizer.
+asm_pretok_next:
+    ENTER_SYSV
+    mov     rdi, rcx
+    mov     rsi, rdx
+    call    pretok_next
     LEAVE_SYSV
 
 ; int asm_tok_get_piece(uint32_t tok_id, const uint8_t **out_ptr, uint64_t *out_len)
@@ -193,7 +240,8 @@ asm_argmax_f32:
     LEAVE_SYSV
 
 ; uint64_t asm_sample_top_p(float *logits, float *probs, uint64_t vocab,
-;                           float temp, float topp, uint64_t *rng)
+;                           float temp, float topp, uint64_t *rng, uint64_t top_k)
+; top_k: 0 (or >= vocab) disables top-k.
 asm_sample_top_p:
     ENTER_SYSV
     vmovss  xmm0, xmm3, xmm3            ; temp (Win64 4th arg)
@@ -202,6 +250,7 @@ asm_sample_top_p:
     mov     rsi, rdx                    ; probs
     mov     rdx, r8                     ; vocab
     mov     rcx, [rsp + 232]            ; &rng (Win64 6th arg)
+    mov     r9,  [rsp + 240]            ; top_k (Win64 7th arg)
     call    sample_top_p
     LEAVE_SYSV
 
@@ -213,9 +262,11 @@ asm_quantize_x_q8_0:
     call    quantize_x_q8_0
     LEAVE_SYSV
 
-; void asm_matmul_q8_0_range(const void *W, const float *x, float *out,
-;                            uint64_t K, uint64_t r0, uint64_t r1)
-asm_matmul_q8_0_range:
+; void asm_matmul_q8_0_range_any(const void *W, const float *x, float *out,
+;                                uint64_t K, uint64_t r0, uint64_t r1)
+; Thread-pool entry: the batched kernel while q8b_n != 0 (batched prefill,
+; activations already quantized), else the 1-token kernel.
+asm_matmul_q8_0_range_any:
     ENTER_SYSV
     mov     rdi, rcx                    ; W
     mov     rsi, rdx                    ; x
@@ -223,14 +274,15 @@ asm_matmul_q8_0_range:
     mov     rcx, r9                     ; K
     mov     r8,  [rsp + 224]            ; r0
     mov     r9,  [rsp + 232]            ; r1
-    call    matmul_q8_0_range
+    call    matmul_q8_0_range_any
     LEAVE_SYSV
 
-; void asm_gqa_attn_range(uint64_t layer_kv_base, uint64_t pos,
+; void asm_gqa_attn_range(uint64_t layer_off, uint64_t pos,
 ;                         uint64_t scale_gqa_packed, uint64_t h0, uint64_t h1)
+; layer_off = byte offset of the layer inside a paged KV block.
 asm_gqa_attn_range:
     ENTER_SYSV
-    mov     rdi, rcx                    ; layer_kv_base
+    mov     rdi, rcx                    ; layer_off
     mov     rsi, rdx                    ; pos
     mov     rdx, r8                     ; scale_gqa_packed
     mov     rcx, r9                     ; h0
@@ -275,14 +327,14 @@ tp_matmul_q8_0:
     add     rsp, 56
     ret
 
-; void tp_gqa_attn(uint64_t layer_kv_base, uint64_t pos,
+; void tp_gqa_attn(uint64_t layer_off, uint64_t pos,
 ;                  uint64_t scale_gqa_packed, uint64_t n_heads)
 tp_gqa_attn:
     sub     rsp, 40
     mov     r9, rcx                     ; n_heads
     mov     r8, rdx                     ; scale_gqa_packed
     mov     rdx, rsi                    ; pos
-    mov     rcx, rdi                    ; layer_kv_base
+    mov     rcx, rdi                    ; layer_off
     vzeroupper
     call    win_tp_gqa_attn
     add     rsp, 40

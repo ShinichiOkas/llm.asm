@@ -1,7 +1,7 @@
 /* ============================================================================
  * server.c — Ultra-compact single-EXE Windows mini LLM server for llm.asm
  *
- * Links directly against unmodified shared/{math,matmul,tokenizer,transformer}.asm
+ * Links directly against unmodified shared/{math,matmul,tokenizer,transformer,pretok}.asm
  * (AVX2+FMA+F16C Q8_0 Qwen3-0.6B engine) via win_bridge.asm.
  *
  * Features:
@@ -46,17 +46,28 @@ typedef struct {
 extern int64_t  asm_model_init(const void *base, uint64_t size, uint64_t max_seq);
 extern void     asm_model_free(void);
 extern void     asm_transformer_forward(uint32_t tok, uint64_t pos, int compute_logits);
-extern uint64_t asm_tok_encode_bpe(const uint8_t *text, uint64_t len, uint32_t *out, uint64_t max_toks);
+extern void     asm_transformer_prefill(const uint32_t *toks, uint64_t n, uint64_t pos0);
+extern int64_t  asm_kv_reserve(uint64_t n_tokens);
+extern void     asm_kv_trim(uint64_t n_tokens);
+extern int64_t  asm_tok_encode_bpe(const uint8_t *text, uint64_t len, uint32_t *out, uint64_t max_toks);
+extern uint64_t asm_pretok_next(const uint8_t *text, uint64_t len);
 extern int      asm_tok_get_piece(uint32_t tok_id, const uint8_t **out_ptr, uint64_t *out_len);
 extern void     asm_ctx_get_info(AsmCtxInfo *out);
 extern uint64_t asm_argmax_f32(const float *arr, uint64_t n);
 extern uint64_t asm_sample_top_p(float *logits, float *probs, uint64_t vocab,
-                                 float temp, float topp, uint64_t *rng);
+                                 float temp, float topp, uint64_t *rng, uint64_t top_k);
 extern void     asm_quantize_x_q8_0(const float *x, uint64_t K);
-extern void     asm_matmul_q8_0_range(const void *W, const float *x, float *out,
-                                      uint64_t K, uint64_t r0, uint64_t r1);
-extern void     asm_gqa_attn_range(uint64_t layer_kv_base, uint64_t pos,
+extern void     asm_matmul_q8_0_range_any(const void *W, const float *x, float *out,
+                                          uint64_t K, uint64_t r0, uint64_t r1);
+extern void     asm_gqa_attn_range(uint64_t layer_off, uint64_t pos,
                                    uint64_t scale_gqa_packed, uint64_t h0, uint64_t h1);
+
+/* --- Data symbols of shared/*.asm (read/written directly) --- */
+extern volatile uint64_t q8b_n;          /* matmul.asm: != 0 while a batched-prefill matmul runs */
+extern uint32_t          g_prefill_batch; /* transformer.asm: 0 = PREFILL_BATCH_MAX, 1 = per token */
+extern const char       *g_model_err;     /* transformer.asm: message of model_init rc=-5 */
+
+#define TOK_TOO_LONG (-1)
 
 /* --- Qwen3 special tokens --- */
 #define TOK_IM_START        151644U
@@ -105,6 +116,8 @@ static char     g_host[64] = "127.0.0.1";
 static int      g_port     = 8080;
 static int      g_threads  = 16;
 static uint64_t g_ctx_len  = 2048;
+static int      g_use_pretok = 1;  /* Qwen regex pre-tokenizer before BPE (--no-pretok: off) */
+static int      g_prefill_bsz = 0; /* --prefill-batch: 0 = engine default (32), 1 = per token */
 
 /* ============================================================================
  * Win32 memory callbacks for shared/transformer.asm
@@ -180,7 +193,7 @@ static DWORD WINAPI tp_worker_proc(LPVOID arg) {
         if (r1 > r0) {
             uint64_t K = g_job_K;
             if (K != 0) {
-                asm_matmul_q8_0_range(g_job_W, (const float *)g_job_x, (float *)g_job_out, K, r0, r1);
+                asm_matmul_q8_0_range_any(g_job_W, (const float *)g_job_x, (float *)g_job_out, K, r0, r1);
             } else {
                 asm_gqa_attn_range((uint64_t)(uintptr_t)g_job_W,
                                    (uint64_t)(uintptr_t)g_job_x,
@@ -233,7 +246,7 @@ static void win_tp_shutdown(void) {
 static void tp_dispatch(const void *W, const void *x, void *out, uint64_t M, uint64_t K) {
     if (g_tp_n <= 1) {
         if (K != 0) {
-            asm_matmul_q8_0_range(W, (const float *)x, (float *)out, K, 0, M);
+            asm_matmul_q8_0_range_any(W, (const float *)x, (float *)out, K, 0, M);
         } else {
             asm_gqa_attn_range((uint64_t)(uintptr_t)W, (uint64_t)(uintptr_t)x,
                                (uint64_t)(uintptr_t)out, 0, M);
@@ -257,7 +270,7 @@ static void tp_dispatch(const void *W, const void *x, void *out, uint64_t M, uin
     uint64_t r1 = (M + N - 1) / N;
     if (r1 > 0) {
         if (K != 0) {
-            asm_matmul_q8_0_range(W, (const float *)x, (float *)out, K, 0, r1);
+            asm_matmul_q8_0_range_any(W, (const float *)x, (float *)out, K, 0, r1);
         } else {
             asm_gqa_attn_range((uint64_t)(uintptr_t)W, (uint64_t)(uintptr_t)x,
                                (uint64_t)(uintptr_t)out, 0, r1);
@@ -273,13 +286,15 @@ static void tp_dispatch(const void *W, const void *x, void *out, uint64_t M, uin
 }
 
 void win_tp_matmul_q8_0(const void *W, const float *x, float *out, uint64_t M, uint64_t K) {
-    asm_quantize_x_q8_0(x, K);
+    /* Batched prefill (q8b_n != 0): bb_matmul already quantized every token's
+       activations into the batch slots; workers run the batched kernel. */
+    if (q8b_n == 0) asm_quantize_x_q8_0(x, K);
     tp_dispatch(W, x, out, M, K);
 }
 
-void win_tp_gqa_attn(uint64_t layer_kv_base, uint64_t pos,
+void win_tp_gqa_attn(uint64_t layer_off, uint64_t pos,
                      uint64_t scale_gqa_packed, uint64_t n_heads) {
-    tp_dispatch((const void *)(uintptr_t)layer_kv_base,
+    tp_dispatch((const void *)(uintptr_t)layer_off,
                 (const void *)(uintptr_t)pos,
                 (void *)(uintptr_t)scale_gqa_packed,
                 n_heads, 0);
@@ -351,8 +366,10 @@ static int load_model_file(const char *explicit_path) {
     int64_t rc = asm_model_init(g_model_base, g_model_size, g_ctx_len);
     if (rc != 0) {
         fprintf(stderr, "[error] asm_model_init failed: %lld\n", (long long)rc);
+        if (rc == -5 && g_model_err) fprintf(stderr, "        %s\n", g_model_err);
         return -8;
     }
+    g_prefill_batch = (uint32_t)g_prefill_bsz;
 
     asm_ctx_get_info(&g_info);
     g_model_loaded = 1;
@@ -568,6 +585,7 @@ typedef struct {
     int      max_tokens;
     float    temperature;
     float    top_p;
+    uint64_t top_k;    /* 0 = off */
     int      stream;
     int      think;
     uint64_t seed;
@@ -843,6 +861,10 @@ static void parse_infer_json(const char *body, size_t len, InferReq *req) {
         } else if (strcmp(key.data, "top_p") == 0) {
             req->top_p = (float)atof(p);
             p = skip_json_value(p, end);
+        } else if (strcmp(key.data, "top_k") == 0) {
+            long long k = atoll(p);
+            req->top_k = (k > 0) ? (uint64_t)k : 0;
+            p = skip_json_value(p, end);
         } else if (strcmp(key.data, "stream") == 0) {
             req->stream = (p < end && *p == 't') ? 1 : 0;
             p = skip_json_value(p, end);
@@ -902,20 +924,64 @@ static void send_sse_headers(SOCKET s) {
 /* ============================================================================
  * Qwen3 Official ChatML + Tool-Calling tokenization & inference runner
  * ============================================================================ */
+/* Tokenizer state below is only touched under g_infer_lock (the BARE_METAL
+   tokenizer also uses one static work buffer). */
+static int       g_tok_overflow = 0;     /* the prompt did not fit the token buffer */
+static uint32_t *g_tok_scratch = NULL;
+static uint64_t  g_tok_scratch_cap = 0;
+
+/* Encode text into out[0..room). Returns the token count, or TOK_TOO_LONG.
+   With g_use_pretok the text is first cut into the pieces of the Qwen regex
+   pre-tokenizer (pretok.asm) and each piece is encoded by itself, like the
+   reference tokenizer (Phase 1 --pretok). The BARE_METAL tok_encode_bpe needs
+   max_toks >= bytes (its scan path drops the bytes past max_toks), so a piece
+   that may not fit in out is encoded into a scratch buffer first. */
+static int64_t encode_text(const uint8_t *s, size_t len, uint32_t *out, uint64_t room) {
+    uint64_t n = 0;
+    while (len > 0) {
+        uint64_t plen = g_use_pretok ? asm_pretok_next(s, (uint64_t)len) : (uint64_t)len;
+        if (plen == 0 || plen > len) plen = len;
+        uint32_t *dst = out + n;
+        if (room - n < plen) {
+            if (g_tok_scratch_cap < plen) {
+                uint32_t *ns = (uint32_t *)realloc(g_tok_scratch, (size_t)plen * sizeof(uint32_t));
+                if (!ns) return TOK_TOO_LONG;
+                g_tok_scratch = ns;
+                g_tok_scratch_cap = plen;
+            }
+            dst = g_tok_scratch;
+        }
+        int64_t k = asm_tok_encode_bpe(s, plen, dst, plen);
+        if (k < 0 || (uint64_t)k > room - n) return TOK_TOO_LONG;
+        if (dst != out + n) memcpy(out + n, dst, (size_t)k * sizeof(uint32_t));
+        n += (uint64_t)k;
+        s += plen;
+        len -= (size_t)plen;
+    }
+    return (int64_t)n;
+}
+
 static uint64_t append_bpe(const char *s, size_t len, uint32_t *out, uint64_t n, uint64_t max_toks) {
-    if (!s || len == 0 || n + 16 >= max_toks) return n;
-    return n + asm_tok_encode_bpe((const uint8_t *)s, (uint64_t)len, out + n, max_toks - n - 16);
+    if (!s || len == 0) return n;
+    if (n + 16 >= max_toks) { g_tok_overflow = 1; return n; }
+    int64_t k = encode_text((const uint8_t *)s, len, out + n, max_toks - n - 16);
+    if (k < 0) { g_tok_overflow = 1; return n; }
+    return n + (uint64_t)k;
 }
 
 static uint64_t append_bpe_cstr(const char *s, uint32_t *out, uint64_t n, uint64_t max_toks) {
     return append_bpe(s, s ? strlen(s) : 0, out, n, max_toks);
 }
 
+/* Sets g_tok_overflow when the prompt does not fit in max_toks tokens. */
 static uint64_t build_prompt_tokens(const InferReq *req, int is_chat, uint32_t *out, uint64_t max_toks) {
     uint64_t n = 0;
+    g_tok_overflow = 0;
     if (!is_chat) {
         const char *p = req->prompt ? req->prompt : "";
-        return asm_tok_encode_bpe((const uint8_t *)p, strlen(p), out, max_toks);
+        int64_t k = encode_text((const uint8_t *)p, strlen(p), out, max_toks);
+        if (k < 0) { g_tok_overflow = 1; return 0; }
+        return (uint64_t)k;
     }
 
     int start_idx = 0;
@@ -966,7 +1032,7 @@ static uint64_t build_prompt_tokens(const InferReq *req, int is_chat, uint32_t *
     }
 
     for (int i = start_idx; i < req->n_msgs; i++) {
-        if (n + 16 >= max_toks) break;
+        if (n + 16 >= max_toks) { g_tok_overflow = 1; break; }
         const ChatMsg *m = &req->msgs[i];
 
         if (strcmp(m->role, "tool") == 0) {
@@ -1031,6 +1097,8 @@ static uint64_t build_prompt_tokens(const InferReq *req, int is_chat, uint32_t *
         }
     }
 
+    /* A guarded special token above was skipped only if n reached max_toks - 16 */
+    if (n + 16 >= max_toks) g_tok_overflow = 1;
     if (n + 10 < max_toks) {
         out[n++] = TOK_IM_START;
         out[n++] = TOK_ASSISTANT;
@@ -1066,10 +1134,36 @@ static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
     if (max_seq > MAX_CTX_LIMIT) max_seq = MAX_CTX_LIMIT;
 
     static uint32_t prompt_toks[MAX_CTX_LIMIT];
-    uint64_t n_prompt = build_prompt_tokens(req, is_chat, prompt_toks, max_seq - 4);
+    uint64_t n_prompt = build_prompt_tokens(req, is_chat, prompt_toks, MAX_CTX_LIMIT);
+    if (g_tok_overflow || n_prompt + 1 > max_seq) {
+        char err[320];
+        int en = snprintf(err, sizeof(err),
+            "{\"error\":{\"message\":\"Prompt is too long for the context window (%llu tokens, ctx=%llu). "
+            "Shorten the messages or start the server with a larger -c.\","
+            "\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+            (unsigned long long)n_prompt, (unsigned long long)max_seq);
+        send_http_response(sock, 400, "Bad Request", "application/json", err, (size_t)en);
+        LeaveCriticalSection(&g_infer_lock);
+        return;
+    }
     if (n_prompt == 0) {
         prompt_toks[0] = TOK_NL;
         n_prompt = 1;
+    }
+
+    int max_gen = req->max_tokens;
+    if (n_prompt + (uint64_t)max_gen > max_seq) {
+        max_gen = (int)(max_seq - n_prompt);
+        if (max_gen < 1) max_gen = 1;
+    }
+
+    /* Paged KV cache (bare-metal engine): back every position this request
+       writes (prompt + generated tokens) before the first forward pass. */
+    if (asm_kv_reserve(n_prompt + (uint64_t)max_gen) != 0) {
+        const char *err = "{\"error\":{\"message\":\"Out of memory for the KV cache\",\"type\":\"server_error\"}}";
+        send_http_response(sock, 503, "Service Unavailable", "application/json", err, strlen(err));
+        LeaveCriticalSection(&g_infer_lock);
+        return;
     }
 
     /* Prefix KV-cache reuse: find common prefix with previous sequence */
@@ -1079,22 +1173,16 @@ static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
         reuse++;
     }
 
+    /* Batched prefill of the new suffix (transformer_prefill: chunks of
+       g_prefill_batch tokens, bit-identical to the per-token path) */
     double t0 = now_ms();
-    for (uint64_t i = reuse; i < n_prompt; i++) {
-        int want_logits = (i + 1 == n_prompt) ? 1 : 0;
-        asm_transformer_forward(prompt_toks[i], i, want_logits);
-        g_kv_tokens[i] = prompt_toks[i];
-    }
+    asm_transformer_prefill(prompt_toks + reuse, n_prompt - reuse, reuse);
+    memcpy(g_kv_tokens + reuse, prompt_toks + reuse, (size_t)(n_prompt - reuse) * sizeof(uint32_t));
     g_kv_len = n_prompt;
     double t_prefill = now_ms() - t0;
 
     uint64_t rng = req->seed ? req->seed : 42ULL;
     uint64_t pos = n_prompt;
-    int max_gen = req->max_tokens;
-    if (pos + (uint64_t)max_gen > max_seq) {
-        max_gen = (int)(max_seq - pos);
-        if (max_gen < 1) max_gen = 1;
-    }
 
     if (req->stream) send_sse_headers(sock);
 
@@ -1115,7 +1203,7 @@ static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
             next_tok = asm_argmax_f32(g_info.logits, g_info.vocab_size);
         } else {
             next_tok = asm_sample_top_p(g_info.logits, g_info.probs, g_info.vocab_size,
-                                        req->temperature, req->top_p, &rng);
+                                        req->temperature, req->top_p, &rng, req->top_k);
         }
 
         if (next_tok == g_info.eos_1 || next_tok == g_info.eos_2) {
@@ -1403,40 +1491,44 @@ static void handle_client(SOCKET sock) {
     StrBuf raw;
     sb_init(&raw, 4096);
     char tmp[4096];
-    char *hdr_end = NULL;
+    /* Offset of the blank line ending the headers. An offset, not a pointer:
+       sb_append_mem may move raw.data while the body is still arriving. */
+    size_t hdr_off = (size_t)-1;
     size_t content_len = 0;
 
     for (;;) {
         int n = recv(sock, tmp, sizeof(tmp), 0);
         if (n <= 0) break;
         sb_append_mem(&raw, tmp, (size_t)n);
-        if (!hdr_end) {
-            hdr_end = strstr(raw.data, "\r\n\r\n");
-            if (hdr_end) {
+        if (hdr_off == (size_t)-1) {
+            const char *he = strstr(raw.data, "\r\n\r\n");
+            if (he) {
+                hdr_off = (size_t)(he - raw.data);
                 const char *cl = raw.data;
-                while (cl < hdr_end) {
+                while (cl < he) {
                     if (_strnicmp(cl, "Content-Length:", 15) == 0) {
                         content_len = (size_t)_strtoui64(cl + 15, NULL, 10);
                         break;
                     }
                     const char *nl = strstr(cl, "\r\n");
-                    if (!nl || nl >= hdr_end) break;
+                    if (!nl || nl >= he) break;
                     cl = nl + 2;
                 }
             }
         }
-        if (hdr_end) {
-            size_t body_have = raw.len - (size_t)((hdr_end + 4) - raw.data);
+        if (hdr_off != (size_t)-1) {
+            size_t body_have = raw.len - (hdr_off + 4);
             if (body_have >= content_len) break;
         }
         if (raw.len > 4 * 1024 * 1024) break;
     }
 
-    if (!hdr_end) {
+    if (hdr_off == (size_t)-1) {
         sb_free(&raw);
         closesocket(sock);
         return;
     }
+    const char *hdr_end = raw.data + hdr_off;
 
     char method[16] = {0}, path[256] = {0};
     sscanf(raw.data, "%15s %255s", method, path);
@@ -1499,6 +1591,9 @@ static void print_usage(const char *argv0) {
            "  -t <threads>     Worker threads (default: 16)\n"
            "  -c <ctx>         KV-cache context length (default: 2048)\n"
            "  --model-name <n> Model ID reported by /v1/models (default: Qwen3-0.6B)\n"
+           "  --prefill-batch <n>  Prompt tokens per batched prefill pass\n"
+           "                   (default 0 = engine max 32, 1 = per token)\n"
+           "  --no-pretok      Skip the Qwen regex pre-tokenizer before BPE\n"
            "  -h, --help       Show this help\n", argv0);
 }
 
@@ -1526,6 +1621,12 @@ int main(int argc, char **argv) {
             g_ctx_len = (uint64_t)_strtoui64(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--model-name") == 0 && i + 1 < argc) {
             strncpy(g_model_name, argv[++i], sizeof(g_model_name) - 1);
+        } else if (strcmp(argv[i], "--prefill-batch") == 0 && i + 1 < argc) {
+            g_prefill_bsz = atoi(argv[++i]);
+            if (g_prefill_bsz < 0) g_prefill_bsz = 0;
+            if (g_prefill_bsz > 32) g_prefill_bsz = 32;   /* PREFILL_BATCH_MAX */
+        } else if (strcmp(argv[i], "--no-pretok") == 0) {
+            g_use_pretok = 0;
         }
     }
 
@@ -1541,10 +1642,11 @@ int main(int argc, char **argv) {
 
     if (g_model_loaded) {
         win_tp_init(g_threads);
-        printf("[llm-serv] Model loaded in %.1f ms: %s (%.2f MiB, %lluL, dim=%llu, ctx=%llu, %dT)\n",
+        printf("[llm-serv] Model loaded in %.1f ms: %s (%.2f MiB, %lluL, dim=%llu, ctx=%llu, %dT, prefill-batch=%d, pretok=%s)\n",
                now_ms() - t0, g_model_name, (double)g_model_size / (1024.0 * 1024.0),
                (unsigned long long)g_info.n_layers, (unsigned long long)g_info.dim,
-               (unsigned long long)g_info.max_seq, g_tp_n);
+               (unsigned long long)g_info.max_seq, g_tp_n,
+               g_prefill_bsz ? g_prefill_bsz : 32, g_use_pretok ? "on" : "off");
     } else {
         printf("[llm-serv] Started in UI-only mode (no embedded model; pass -m <model.asmbin>)\n");
     }
