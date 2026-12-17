@@ -18,7 +18,8 @@ try {
     # Engine modules of shared/ (bare-metal flavour: no Linux syscalls; the
     # Win64 bridge supplies sys_mmap_anon / sys_munmap / tp_* callbacks).
     # The bridge reads g_ctx offsets from constants.inc, so it gets the same defines.
-    $AsmDefs = "-f win64 -DBARE_METAL -DFAST_Q8=1 -Ishared/"
+    # -DQ1_CPU: same as the Phase 1 default build (FAST_Q8=1, AVX2): .asmbin v4 Q1_0 models load too.
+    $AsmDefs = "-f win64 -DBARE_METAL -DFAST_Q8=1 -DQ1_CPU -Ishared/"
     $AsmMods = @("math", "matmul", "tokenizer", "transformer", "pretok")
     $nasmLines = @("set -e", "mkdir -p build/win-server")
     foreach ($m in $AsmMods) {

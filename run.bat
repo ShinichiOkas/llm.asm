@@ -30,7 +30,7 @@ echo.
 echo ============================================================
 echo   llm.asm Launcher ^(100%% Pure x86-64 Assembly LLMs^)
 echo ============================================================
-echo   1) Phase 1: Qwen3-0.6B Interactive Chat ^(14 KB ELF^)
+echo   1) Phase 1: Qwen3-0.6B Interactive Chat ^(static ELF^)
 echo   2) Phase 1: Qwen3-0.6B One-Shot Benchmark Prompt
 echo   3) Phase 2: Bare-Metal Qwen3-0.6B OS ^(QEMU Serial^)
 echo   4) Phase 2: Bare-Metal Qwen3-0.6B OS ^(QEMU VGA Window^)
