@@ -1,0 +1,304 @@
+; ============================================================================
+; win_bridge.asm — Win64 x64 ABI <-> System V AMD64 ABI bridge for llm.asm
+;
+; Allows linking unmodified shared/{math,matmul,tokenizer,transformer}.asm
+; (assembled with: nasm -f win64 -DBARE_METAL -DFAST_Q8=1) directly into a
+; native Windows x64 PE executable with zero runtime overhead.
+; ============================================================================
+
+bits 64
+default rel
+
+%include "constants.inc"
+
+; --- Symbols from shared/*.asm (System V AMD64 ABI) ---
+extern g_ctx
+extern model_init
+extern model_free
+extern transformer_forward
+extern tok_encode_bpe
+extern argmax_f32
+extern sample_top_p
+extern quantize_x_q8_0
+extern matmul_q8_0_range
+extern gqa_attn_range
+
+; --- Symbols from server.c (Win64 x64 ABI) ---
+extern win_alloc_anon
+extern win_free_anon
+extern win_tp_matmul_q8_0
+extern win_tp_gqa_attn
+
+; --- Exports for server.c (Win64 x64 ABI) ---
+global asm_model_init
+global asm_model_free
+global asm_transformer_forward
+global asm_tok_encode_bpe
+global asm_tok_get_piece
+global asm_ctx_get_info
+global asm_argmax_f32
+global asm_sample_top_p
+global asm_quantize_x_q8_0
+global asm_matmul_q8_0_range
+global asm_gqa_attn_range
+
+; --- Exports for shared/*.asm (System V AMD64 ABI) ---
+global sys_mmap_anon
+global sys_munmap
+global sys_write_all
+global str_len
+global tp_matmul_q8_0
+global tp_gqa_attn
+
+; ----------------------------------------------------------------------------
+; Macros for Win64 -> SysV calls
+; At entry: rsp % 16 == 8.
+; Push rdi, rsi (16B) + sub rsp, 168 (160B for xmm6..15 + 8B align) -> rsp % 16 == 0.
+; Original Win64 stack args: 5th = [rsp + 224], 6th = [rsp + 232].
+; ----------------------------------------------------------------------------
+%macro ENTER_SYSV 0
+    push    rdi
+    push    rsi
+    sub     rsp, 168
+    vmovdqa [rsp +   0], xmm6
+    vmovdqa [rsp +  16], xmm7
+    vmovdqa [rsp +  32], xmm8
+    vmovdqa [rsp +  48], xmm9
+    vmovdqa [rsp +  64], xmm10
+    vmovdqa [rsp +  80], xmm11
+    vmovdqa [rsp +  96], xmm12
+    vmovdqa [rsp + 112], xmm13
+    vmovdqa [rsp + 128], xmm14
+    vmovdqa [rsp + 144], xmm15
+%endmacro
+
+%macro LEAVE_SYSV 0
+    vmovdqa xmm6,  [rsp +   0]
+    vmovdqa xmm7,  [rsp +  16]
+    vmovdqa xmm8,  [rsp +  32]
+    vmovdqa xmm9,  [rsp +  48]
+    vmovdqa xmm10, [rsp +  64]
+    vmovdqa xmm11, [rsp +  80]
+    vmovdqa xmm12, [rsp +  96]
+    vmovdqa xmm13, [rsp + 112]
+    vmovdqa xmm14, [rsp + 128]
+    vmovdqa xmm15, [rsp + 144]
+    vzeroupper
+    add     rsp, 168
+    pop     rsi
+    pop     rdi
+    ret
+%endmacro
+
+section .text
+
+; ============================================================================
+; Win64 -> SysV wrappers
+; ============================================================================
+
+; int64_t asm_model_init(const void *base, uint64_t size, uint64_t max_seq)
+asm_model_init:
+    ENTER_SYSV
+    mov     rdi, rcx
+    mov     rsi, rdx
+    mov     rdx, r8
+    call    model_init
+    LEAVE_SYSV
+
+; void asm_model_free(void)
+asm_model_free:
+    ENTER_SYSV
+    call    model_free
+    LEAVE_SYSV
+
+; void asm_transformer_forward(uint32_t tok, uint64_t pos, int compute_logits)
+asm_transformer_forward:
+    ENTER_SYSV
+    mov     edi, ecx
+    mov     rsi, rdx
+    mov     edx, r8d
+    call    transformer_forward
+    LEAVE_SYSV
+
+; uint64_t asm_tok_encode_bpe(const uint8_t *text, uint64_t len, uint32_t *out, uint64_t max_toks)
+asm_tok_encode_bpe:
+    ENTER_SYSV
+    mov     rdi, rcx
+    mov     rsi, rdx
+    mov     rdx, r8
+    mov     rcx, r9
+    call    tok_encode_bpe
+    LEAVE_SYSV
+
+; int asm_tok_get_piece(uint32_t tok_id, const uint8_t **out_ptr, uint64_t *out_len)
+; Pure Win64 leaf helper reading g_ctx directly.
+asm_tok_get_piece:
+    lea     rax, [rel g_ctx]
+    mov     r9d, ecx                    ; zero-extend tok_id into r9
+    cmp     r9, [rax + CTX_VOCAB_SIZE]
+    jae     .bad
+    mov     r10, [rax + CTX_TOK_OFFS_PTR]
+    mov     r11d, [r10 + r9*4]          ; start
+    mov     ecx, [r10 + r9*4 + 4]       ; end
+    sub     ecx, r11d                   ; len
+    mov     r10, [rax + CTX_TOK_BYTES_PTR]
+    add     r10, r11
+    mov     [rdx], r10
+    mov     [r8], rcx
+    mov     eax, 1
+    ret
+.bad:
+    xor     eax, eax
+    mov     qword [rdx], 0
+    mov     qword [r8], 0
+    ret
+
+; struct AsmCtxInfo {
+;   uint64_t vocab_size;  // 0
+;   uint64_t max_seq;     // 8
+;   uint64_t eos_1;       // 16
+;   uint64_t eos_2;       // 24
+;   float   *logits;      // 32
+;   float   *probs;       // 40
+;   uint64_t dim;         // 48
+;   uint64_t n_layers;    // 56
+; };
+; void asm_ctx_get_info(AsmCtxInfo *out)
+asm_ctx_get_info:
+    lea     rax, [rel g_ctx]
+    mov     rdx, [rax + CTX_VOCAB_SIZE]
+    mov     [rcx + 0], rdx
+    mov     rdx, [rax + CTX_MAX_SEQ]
+    mov     [rcx + 8], rdx
+    mov     rdx, [rax + CTX_EOS_1]
+    mov     [rcx + 16], rdx
+    mov     rdx, [rax + CTX_EOS_2]
+    mov     [rcx + 24], rdx
+    mov     rdx, [rax + CTX_BUF_LOGITS]
+    mov     [rcx + 32], rdx
+    mov     rdx, [rax + CTX_BUF_PROBS]
+    mov     [rcx + 40], rdx
+    mov     rdx, [rax + CTX_DIM]
+    mov     [rcx + 48], rdx
+    mov     rdx, [rax + CTX_N_LAYERS]
+    mov     [rcx + 56], rdx
+    ret
+
+; uint64_t asm_argmax_f32(const float *arr, uint64_t n)
+asm_argmax_f32:
+    ENTER_SYSV
+    mov     rdi, rcx
+    mov     rsi, rdx
+    call    argmax_f32
+    LEAVE_SYSV
+
+; uint64_t asm_sample_top_p(float *logits, float *probs, uint64_t vocab,
+;                           float temp, float topp, uint64_t *rng)
+asm_sample_top_p:
+    ENTER_SYSV
+    vmovss  xmm0, xmm3, xmm3            ; temp (Win64 4th arg)
+    vmovss  xmm1, [rsp + 224]           ; topp (Win64 5th arg)
+    mov     rdi, rcx                    ; logits
+    mov     rsi, rdx                    ; probs
+    mov     rdx, r8                     ; vocab
+    mov     rcx, [rsp + 232]            ; &rng (Win64 6th arg)
+    call    sample_top_p
+    LEAVE_SYSV
+
+; void asm_quantize_x_q8_0(const float *x, uint64_t K)
+asm_quantize_x_q8_0:
+    ENTER_SYSV
+    mov     rdi, rcx
+    mov     rsi, rdx
+    call    quantize_x_q8_0
+    LEAVE_SYSV
+
+; void asm_matmul_q8_0_range(const void *W, const float *x, float *out,
+;                            uint64_t K, uint64_t r0, uint64_t r1)
+asm_matmul_q8_0_range:
+    ENTER_SYSV
+    mov     rdi, rcx                    ; W
+    mov     rsi, rdx                    ; x
+    mov     rdx, r8                     ; out
+    mov     rcx, r9                     ; K
+    mov     r8,  [rsp + 224]            ; r0
+    mov     r9,  [rsp + 232]            ; r1
+    call    matmul_q8_0_range
+    LEAVE_SYSV
+
+; void asm_gqa_attn_range(uint64_t layer_kv_base, uint64_t pos,
+;                         uint64_t scale_gqa_packed, uint64_t h0, uint64_t h1)
+asm_gqa_attn_range:
+    ENTER_SYSV
+    mov     rdi, rcx                    ; layer_kv_base
+    mov     rsi, rdx                    ; pos
+    mov     rdx, r8                     ; scale_gqa_packed
+    mov     rcx, r9                     ; h0
+    mov     r8,  [rsp + 224]            ; h1
+    call    gqa_attn_range
+    LEAVE_SYSV
+
+; ============================================================================
+; SysV -> Win64 callbacks (called from shared/transformer.asm & tokenizer.asm)
+; At entry: rsp % 16 == 8. sub rsp, 56 -> rsp % 16 == 0, 32B shadow + 16B args.
+; ============================================================================
+
+; void *sys_mmap_anon(uint64_t size)
+sys_mmap_anon:
+    sub     rsp, 40
+    mov     rcx, rdi
+    vzeroupper
+    call    win_alloc_anon
+    add     rsp, 40
+    ret
+
+; int64_t sys_munmap(void *ptr, uint64_t size)
+sys_munmap:
+    sub     rsp, 40
+    mov     rcx, rdi
+    mov     rdx, rsi
+    vzeroupper
+    call    win_free_anon
+    add     rsp, 40
+    ret
+
+; void tp_matmul_q8_0(const void *W, const float *x, float *out, uint64_t M, uint64_t K)
+tp_matmul_q8_0:
+    sub     rsp, 56
+    mov     [rsp + 32], r8              ; 5th arg: K
+    mov     r9, rcx                     ; 4th arg: M
+    mov     r8, rdx                     ; 3rd arg: out
+    mov     rdx, rsi                    ; 2nd arg: x
+    mov     rcx, rdi                    ; 1st arg: W
+    vzeroupper
+    call    win_tp_matmul_q8_0
+    add     rsp, 56
+    ret
+
+; void tp_gqa_attn(uint64_t layer_kv_base, uint64_t pos,
+;                  uint64_t scale_gqa_packed, uint64_t n_heads)
+tp_gqa_attn:
+    sub     rsp, 40
+    mov     r9, rcx                     ; n_heads
+    mov     r8, rdx                     ; scale_gqa_packed
+    mov     rdx, rsi                    ; pos
+    mov     rcx, rdi                    ; layer_kv_base
+    vzeroupper
+    call    win_tp_gqa_attn
+    add     rsp, 40
+    ret
+
+; Unused at runtime by server, kept to satisfy tokenizer.asm extern symbols
+sys_write_all:
+    mov     rax, rdx
+    ret
+
+str_len:
+    xor     rax, rax
+.lp:
+    cmp     byte [rdi + rax], 0
+    je      .done
+    inc     rax
+    jmp     .lp
+.done:
+    ret

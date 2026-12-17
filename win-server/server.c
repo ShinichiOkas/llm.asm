@@ -1,0 +1,1606 @@
+/* ============================================================================
+ * server.c — Ultra-compact single-EXE Windows mini LLM server for llm.asm
+ *
+ * Links directly against unmodified shared/{math,matmul,tokenizer,transformer}.asm
+ * (AVX2+FMA+F16C Q8_0 Qwen3-0.6B engine) via win_bridge.asm.
+ *
+ * Features:
+ *   - Zero external DLLs (only Windows built-in kernel32, ws2_32, synchronization)
+ *   - Zero-copy PE overlay bundle loader (MapViewOfFile on self .exe -> 0ms extract)
+ *   - Hybrid spin-then-WaitOnAddress lock-free Win32 thread pool (bit-exact 1..64T)
+ *   - Prefix KV-cache reuse across multi-turn chat
+ *   - OpenAI-compatible HTTP API:
+ *       GET  /                     (embedded lightweight chat Web UI)
+ *       GET  /health               (server & model status)
+ *       GET  /v1/models            (OpenAI models list)
+ *       POST /v1/chat/completions  (non-streaming & SSE streaming)
+ *       POST /v1/completions       (non-streaming & SSE streaming)
+ * ============================================================================ */
+
+#define WIN32_LEAN_AND_MEAN
+#define _CRT_SECURE_NO_WARNINGS
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "synchronization.lib")
+
+/* --- Assembly bridge declarations (win_bridge.asm) --- */
+typedef struct {
+    uint64_t vocab_size;
+    uint64_t max_seq;
+    uint64_t eos_1;
+    uint64_t eos_2;
+    float   *logits;
+    float   *probs;
+    uint64_t dim;
+    uint64_t n_layers;
+} AsmCtxInfo;
+
+extern int64_t  asm_model_init(const void *base, uint64_t size, uint64_t max_seq);
+extern void     asm_model_free(void);
+extern void     asm_transformer_forward(uint32_t tok, uint64_t pos, int compute_logits);
+extern uint64_t asm_tok_encode_bpe(const uint8_t *text, uint64_t len, uint32_t *out, uint64_t max_toks);
+extern int      asm_tok_get_piece(uint32_t tok_id, const uint8_t **out_ptr, uint64_t *out_len);
+extern void     asm_ctx_get_info(AsmCtxInfo *out);
+extern uint64_t asm_argmax_f32(const float *arr, uint64_t n);
+extern uint64_t asm_sample_top_p(float *logits, float *probs, uint64_t vocab,
+                                 float temp, float topp, uint64_t *rng);
+extern void     asm_quantize_x_q8_0(const float *x, uint64_t K);
+extern void     asm_matmul_q8_0_range(const void *W, const float *x, float *out,
+                                      uint64_t K, uint64_t r0, uint64_t r1);
+extern void     asm_gqa_attn_range(uint64_t layer_kv_base, uint64_t pos,
+                                   uint64_t scale_gqa_packed, uint64_t h0, uint64_t h1);
+
+/* --- Qwen3 special tokens --- */
+#define TOK_IM_START        151644U
+#define TOK_IM_END          151645U
+#define TOK_TOOL_CALL_START 151657U
+#define TOK_TOOL_CALL_END   151658U
+#define TOK_TOOL_RESP_START 151665U
+#define TOK_TOOL_RESP_END   151666U
+#define TOK_THINK_START     151667U
+#define TOK_THINK_END       151668U
+#define TOK_SYSTEM          8948U
+#define TOK_USER            872U
+#define TOK_ASSISTANT       77091U
+#define TOK_NL              198U
+#define TOK_NL2             271U
+
+/* --- PE overlay bundle footer (32 bytes at EOF) --- */
+#define BUNDLE_MAGIC "LLMSERV1"
+#pragma pack(push, 1)
+typedef struct {
+    char     magic[8];
+    uint64_t offset;
+    uint64_t size;
+    uint64_t flags;
+} BundleFooter;
+#pragma pack(pop)
+
+/* --- Global model & runtime state --- */
+static HANDLE   g_file_handle   = INVALID_HANDLE_VALUE;
+static HANDLE   g_map_handle    = NULL;
+static void    *g_map_view      = NULL;
+static void    *g_model_base    = NULL;
+static uint64_t g_model_size    = 0;
+static int      g_model_loaded  = 0;
+static char     g_model_name[128] = "Qwen3-0.6B";
+static AsmCtxInfo g_info;
+static CRITICAL_SECTION g_infer_lock;
+
+/* Prefix KV-cache tracker */
+#define MAX_CTX_LIMIT 8192
+static uint32_t g_kv_tokens[MAX_CTX_LIMIT];
+static uint64_t g_kv_len = 0;
+
+/* Config */
+static char     g_host[64] = "127.0.0.1";
+static int      g_port     = 8080;
+static int      g_threads  = 16;
+static uint64_t g_ctx_len  = 2048;
+
+/* ============================================================================
+ * Win32 memory callbacks for shared/transformer.asm
+ * ============================================================================ */
+void *win_alloc_anon(uint64_t size) {
+    void *p = VirtualAlloc(NULL, (SIZE_T)size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    return p ? p : (void *)(intptr_t)-1;
+}
+
+int64_t win_free_anon(void *ptr, uint64_t size) {
+    (void)size;
+    if (!ptr || ptr == g_model_base) return 0;
+    VirtualFree(ptr, 0, MEM_RELEASE);
+    return 0;
+}
+
+/* ============================================================================
+ * Hybrid spin-then-WaitOnAddress Win32 Thread Pool
+ * ============================================================================ */
+#define MAX_TP_THREADS 64
+#define TP_SPIN_LIMIT  200000
+
+typedef struct {
+    __declspec(align(64)) volatile LONG done_gen;
+    char pad[60];
+} WorkerSlot;
+
+static int              g_tp_n = 1;
+static HANDLE           g_tp_handles[MAX_TP_THREADS];
+static volatile LONG    g_tp_gen = 0;
+static volatile LONG    g_tp_stop = 0;
+static volatile LONG    g_tp_waiters = 0;
+static WorkerSlot       g_tp_slots[MAX_TP_THREADS];
+
+static const void * volatile g_job_W;
+static const void * volatile g_job_x;
+static void       * volatile g_job_out;
+static uint64_t     volatile g_job_M;
+static uint64_t     volatile g_job_K; /* 0 = GQA attention job */
+
+static DWORD WINAPI tp_worker_proc(LPVOID arg) {
+    uint64_t tid = (uint64_t)(uintptr_t)arg;
+    LONG my_gen = 0;
+
+    for (;;) {
+        LONG cur = g_tp_gen;
+        if (cur == my_gen) {
+            int spun = 0;
+            for (int i = 0; i < TP_SPIN_LIMIT; i++) {
+                cur = g_tp_gen;
+                if (cur != my_gen) { spun = 1; break; }
+                YieldProcessor();
+            }
+            if (!spun) {
+                InterlockedIncrement(&g_tp_waiters);
+                cur = g_tp_gen;
+                if (cur == my_gen) {
+                    WaitOnAddress((volatile void *)&g_tp_gen, &my_gen, sizeof(LONG), INFINITE);
+                }
+                InterlockedDecrement(&g_tp_waiters);
+                continue;
+            }
+        }
+
+        if (g_tp_stop) break;
+        my_gen = cur;
+
+        uint64_t M = g_job_M;
+        uint64_t N = (uint64_t)g_tp_n;
+        uint64_t r0 = (tid * M + N - 1) / N;
+        uint64_t r1 = (tid + 1 == N) ? M : (((tid + 1) * M + N - 1) / N);
+
+        if (r1 > r0) {
+            uint64_t K = g_job_K;
+            if (K != 0) {
+                asm_matmul_q8_0_range(g_job_W, (const float *)g_job_x, (float *)g_job_out, K, r0, r1);
+            } else {
+                asm_gqa_attn_range((uint64_t)(uintptr_t)g_job_W,
+                                   (uint64_t)(uintptr_t)g_job_x,
+                                   (uint64_t)(uintptr_t)g_job_out,
+                                   r0, r1);
+            }
+        }
+
+        MemoryBarrier();
+        g_tp_slots[tid].done_gen = my_gen;
+    }
+    return 0;
+}
+
+static void win_tp_init(int n_threads) {
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > MAX_TP_THREADS) n_threads = MAX_TP_THREADS;
+    g_tp_n = n_threads;
+    g_tp_gen = 0;
+    g_tp_stop = 0;
+    g_tp_waiters = 0;
+    memset(g_tp_slots, 0, sizeof(g_tp_slots));
+    memset(g_tp_handles, 0, sizeof(g_tp_handles));
+
+    for (int i = 1; i < n_threads; i++) {
+        HANDLE h = CreateThread(NULL, 131072, tp_worker_proc, (LPVOID)(uintptr_t)i, 0, NULL);
+        if (!h) {
+            g_tp_n = i;
+            break;
+        }
+        g_tp_handles[i] = h;
+    }
+}
+
+static void win_tp_shutdown(void) {
+    if (g_tp_n <= 1) return;
+    g_tp_stop = 1;
+    InterlockedIncrement(&g_tp_gen);
+    WakeByAddressAll((void *)&g_tp_gen);
+    for (int i = 1; i < g_tp_n; i++) {
+        if (g_tp_handles[i]) {
+            WaitForSingleObject(g_tp_handles[i], 2000);
+            CloseHandle(g_tp_handles[i]);
+            g_tp_handles[i] = NULL;
+        }
+    }
+    g_tp_n = 1;
+}
+
+static void tp_dispatch(const void *W, const void *x, void *out, uint64_t M, uint64_t K) {
+    if (g_tp_n <= 1) {
+        if (K != 0) {
+            asm_matmul_q8_0_range(W, (const float *)x, (float *)out, K, 0, M);
+        } else {
+            asm_gqa_attn_range((uint64_t)(uintptr_t)W, (uint64_t)(uintptr_t)x,
+                               (uint64_t)(uintptr_t)out, 0, M);
+        }
+        return;
+    }
+
+    g_job_W   = W;
+    g_job_x   = x;
+    g_job_out = out;
+    g_job_M   = M;
+    g_job_K   = K;
+    MemoryBarrier();
+
+    LONG new_gen = InterlockedIncrement(&g_tp_gen);
+    if (g_tp_waiters > 0) {
+        WakeByAddressAll((void *)&g_tp_gen);
+    }
+
+    uint64_t N = (uint64_t)g_tp_n;
+    uint64_t r1 = (M + N - 1) / N;
+    if (r1 > 0) {
+        if (K != 0) {
+            asm_matmul_q8_0_range(W, (const float *)x, (float *)out, K, 0, r1);
+        } else {
+            asm_gqa_attn_range((uint64_t)(uintptr_t)W, (uint64_t)(uintptr_t)x,
+                               (uint64_t)(uintptr_t)out, 0, r1);
+        }
+    }
+
+    for (int tid = 1; tid < g_tp_n; tid++) {
+        while (g_tp_slots[tid].done_gen != new_gen) {
+            YieldProcessor();
+        }
+    }
+    MemoryBarrier();
+}
+
+void win_tp_matmul_q8_0(const void *W, const float *x, float *out, uint64_t M, uint64_t K) {
+    asm_quantize_x_q8_0(x, K);
+    tp_dispatch(W, x, out, M, K);
+}
+
+void win_tp_gqa_attn(uint64_t layer_kv_base, uint64_t pos,
+                     uint64_t scale_gqa_packed, uint64_t n_heads) {
+    tp_dispatch((const void *)(uintptr_t)layer_kv_base,
+                (const void *)(uintptr_t)pos,
+                (void *)(uintptr_t)scale_gqa_packed,
+                n_heads, 0);
+}
+
+/* ============================================================================
+ * Model loader: external .asmbin OR zero-copy self-EXE PE overlay
+ * ============================================================================ */
+static int load_model_file(const char *explicit_path) {
+    char path[MAX_PATH];
+    int from_self = 0;
+
+    if (explicit_path && explicit_path[0]) {
+        strncpy(path, explicit_path, sizeof(path) - 1);
+        path[sizeof(path) - 1] = '\0';
+    } else {
+        DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return -1;
+        from_self = 1;
+    }
+
+    g_file_handle = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_file_handle == INVALID_HANDLE_VALUE) return -2;
+
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(g_file_handle, &fsz) || fsz.QuadPart < 128) {
+        CloseHandle(g_file_handle);
+        g_file_handle = INVALID_HANDLE_VALUE;
+        return -3;
+    }
+
+    g_map_handle = CreateFileMappingA(g_file_handle, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!g_map_handle) {
+        CloseHandle(g_file_handle);
+        g_file_handle = INVALID_HANDLE_VALUE;
+        return -4;
+    }
+
+    g_map_view = MapViewOfFile(g_map_handle, FILE_MAP_READ, 0, 0, 0);
+    if (!g_map_view) {
+        CloseHandle(g_map_handle);
+        CloseHandle(g_file_handle);
+        g_map_handle = NULL;
+        g_file_handle = INVALID_HANDLE_VALUE;
+        return -5;
+    }
+
+    uint64_t total_sz = (uint64_t)fsz.QuadPart;
+    if (from_self) {
+        if (total_sz <= sizeof(BundleFooter)) return -6;
+        const BundleFooter *ft = (const BundleFooter *)((const uint8_t *)g_map_view + total_sz - sizeof(BundleFooter));
+        if (memcmp(ft->magic, BUNDLE_MAGIC, 8) != 0) {
+            UnmapViewOfFile(g_map_view); g_map_view = NULL;
+            CloseHandle(g_map_handle);   g_map_handle = NULL;
+            CloseHandle(g_file_handle);  g_file_handle = INVALID_HANDLE_VALUE;
+            return 0; /* No embedded bundle; server runs in UI-only mode */
+        }
+        if (ft->offset + ft->size > total_sz - sizeof(BundleFooter) || (ft->offset & 63) != 0) {
+            return -7;
+        }
+        g_model_base = (uint8_t *)g_map_view + ft->offset;
+        g_model_size = ft->size;
+    } else {
+        g_model_base = g_map_view;
+        g_model_size = total_sz;
+    }
+
+    int64_t rc = asm_model_init(g_model_base, g_model_size, g_ctx_len);
+    if (rc != 0) {
+        fprintf(stderr, "[error] asm_model_init failed: %lld\n", (long long)rc);
+        return -8;
+    }
+
+    asm_ctx_get_info(&g_info);
+    g_model_loaded = 1;
+    g_kv_len = 0;
+    return 1;
+}
+
+static void unload_model(void) {
+    if (g_model_loaded) {
+        asm_model_free();
+        g_model_loaded = 0;
+    }
+    if (g_map_view) { UnmapViewOfFile(g_map_view); g_map_view = NULL; }
+    if (g_map_handle) { CloseHandle(g_map_handle); g_map_handle = NULL; }
+    if (g_file_handle != INVALID_HANDLE_VALUE) { CloseHandle(g_file_handle); g_file_handle = INVALID_HANDLE_VALUE; }
+}
+
+/* ============================================================================
+ * Minimal string buffer & JSON helpers (zero dependencies)
+ * ============================================================================ */
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} StrBuf;
+
+static void sb_init(StrBuf *sb, size_t init_cap) {
+    sb->cap = init_cap > 64 ? init_cap : 64;
+    sb->data = (char *)malloc(sb->cap);
+    sb->len = 0;
+    if (sb->data) sb->data[0] = '\0';
+}
+
+static void sb_free(StrBuf *sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = sb->cap = 0;
+}
+
+static void sb_reserve(StrBuf *sb, size_t add) {
+    if (sb->len + add + 1 <= sb->cap) return;
+    size_t ncap = sb->cap * 2;
+    while (ncap < sb->len + add + 1) ncap *= 2;
+    char *p = (char *)realloc(sb->data, ncap);
+    if (!p) return;
+    sb->data = p;
+    sb->cap = ncap;
+}
+
+static void sb_append_mem(StrBuf *sb, const char *s, size_t n) {
+    sb_reserve(sb, n);
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append(StrBuf *sb, const char *s) {
+    sb_append_mem(sb, s, strlen(s));
+}
+
+static void sb_append_json_escaped(StrBuf *sb, const uint8_t *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = s[i];
+        if (c == '"')       sb_append(sb, "\\\"");
+        else if (c == '\\') sb_append(sb, "\\\\");
+        else if (c == '\b') sb_append(sb, "\\b");
+        else if (c == '\f') sb_append(sb, "\\f");
+        else if (c == '\n') sb_append(sb, "\\n");
+        else if (c == '\r') sb_append(sb, "\\r");
+        else if (c == '\t') sb_append(sb, "\\t");
+        else if (c < 0x20) {
+            char tmp[8];
+            snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+            sb_append(sb, tmp);
+        } else {
+            sb_append_mem(sb, (const char *)&c, 1);
+        }
+    }
+}
+
+/* Minimal JSON scanner for OpenAI chat/completions payloads */
+static const char *skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static int parse_hex4(const char *p, uint32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (uint32_t)(c - 'A' + 10);
+        else return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+static void sb_append_utf8(StrBuf *sb, uint32_t cp) {
+    uint8_t buf[4];
+    if (cp < 0x80) {
+        buf[0] = (uint8_t)cp;
+        sb_append_mem(sb, (char *)buf, 1);
+    } else if (cp < 0x800) {
+        buf[0] = (uint8_t)(0xC0 | (cp >> 6));
+        buf[1] = (uint8_t)(0x80 | (cp & 0x3F));
+        sb_append_mem(sb, (char *)buf, 2);
+    } else if (cp < 0x10000) {
+        buf[0] = (uint8_t)(0xE0 | (cp >> 12));
+        buf[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = (uint8_t)(0x80 | (cp & 0x3F));
+        sb_append_mem(sb, (char *)buf, 3);
+    } else {
+        buf[0] = (uint8_t)(0xF0 | (cp >> 18));
+        buf[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+        buf[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        buf[3] = (uint8_t)(0x80 | (cp & 0x3F));
+        sb_append_mem(sb, (char *)buf, 4);
+    }
+}
+
+static const char *parse_json_string(const char *p, const char *end, StrBuf *out) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    while (p < end) {
+        char c = *p++;
+        if (c == '"') return p;
+        if (c == '\\' && p < end) {
+            char e = *p++;
+            switch (e) {
+                case '"':  if (out) sb_append_mem(out, "\"", 1); break;
+                case '\\': if (out) sb_append_mem(out, "\\", 1); break;
+                case '/':  if (out) sb_append_mem(out, "/", 1);  break;
+                case 'b':  if (out) sb_append_mem(out, "\b", 1); break;
+                case 'f':  if (out) sb_append_mem(out, "\f", 1); break;
+                case 'n':  if (out) sb_append_mem(out, "\n", 1); break;
+                case 'r':  if (out) sb_append_mem(out, "\r", 1); break;
+                case 't':  if (out) sb_append_mem(out, "\t", 1); break;
+                case 'u':
+                    if (p + 4 <= end) {
+                        uint32_t cp = 0;
+                        if (parse_hex4(p, &cp)) {
+                            p += 4;
+                            if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                                uint32_t lo = 0;
+                                if (parse_hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                    p += 6;
+                                }
+                            }
+                            if (out) sb_append_utf8(out, cp);
+                        }
+                    }
+                    break;
+                default:
+                    if (out) sb_append_mem(out, &e, 1);
+                    break;
+            }
+        } else {
+            if (out) sb_append_mem(out, &c, 1);
+        }
+    }
+    return NULL;
+}
+
+static const char *skip_json_value(const char *p, const char *end) {
+    p = skip_ws(p, end);
+    if (p >= end) return end;
+    if (*p == '"') {
+        const char *q = parse_json_string(p, end, NULL);
+        return q ? q : end;
+    }
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = (open == '{') ? '}' : ']';
+        int depth = 1;
+        p++;
+        while (p < end && depth > 0) {
+            if (*p == '"') {
+                const char *q = parse_json_string(p, end, NULL);
+                p = q ? q : end;
+                continue;
+            }
+            if (*p == open) depth++;
+            else if (*p == close) depth--;
+            p++;
+        }
+        return p;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+typedef struct {
+    char *name;
+    char *arguments; /* raw JSON object text */
+} ToolCallSpec;
+
+typedef struct {
+    char          role[16];
+    char         *content;
+    ToolCallSpec *tool_calls;
+    int           n_tool_calls;
+} ChatMsg;
+
+typedef struct {
+    ChatMsg *msgs;
+    int      n_msgs;
+    char   **tools_raw;
+    int      n_tools;
+    char    *prompt;
+    int      max_tokens;
+    float    temperature;
+    float    top_p;
+    int      stream;
+    int      think;
+    uint64_t seed;
+} InferReq;
+
+static void infer_req_free(InferReq *r) {
+    for (int i = 0; i < r->n_msgs; i++) {
+        free(r->msgs[i].content);
+        for (int j = 0; j < r->msgs[i].n_tool_calls; j++) {
+            free(r->msgs[i].tool_calls[j].name);
+            free(r->msgs[i].tool_calls[j].arguments);
+        }
+        free(r->msgs[i].tool_calls);
+    }
+    free(r->msgs);
+    for (int i = 0; i < r->n_tools; i++) free(r->tools_raw[i]);
+    free(r->tools_raw);
+    free(r->prompt);
+}
+
+static char *dup_slice(const char *s, size_t n) {
+    char *p = (char *)malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static void parse_tools_array(const char *p, const char *end, InferReq *req) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != '[') return;
+    p++;
+    int cap = 8;
+    req->tools_raw = (char **)calloc((size_t)cap, sizeof(char *));
+    req->n_tools = 0;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == ']') break;
+        if (*p == ',') { p++; continue; }
+        const char *item_start = p;
+        const char *item_end = skip_json_value(p, end);
+        if (item_end > item_start && *item_start == '{') {
+            if (req->n_tools >= cap) {
+                cap *= 2;
+                req->tools_raw = (char **)realloc(req->tools_raw, (size_t)cap * sizeof(char *));
+            }
+            req->tools_raw[req->n_tools++] = dup_slice(item_start, (size_t)(item_end - item_start));
+        }
+        p = item_end;
+    }
+}
+
+static void parse_fn_object(const char *p, const char *end, ToolCallSpec *tc) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') return;
+    p++;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        StrBuf key; sb_init(&key, 32);
+        const char *q = parse_json_string(p, end, &key);
+        if (!q) { sb_free(&key); break; }
+        p = skip_ws(q, end);
+        if (p < end && *p == ':') p++;
+        p = skip_ws(p, end);
+        if (strcmp(key.data, "name") == 0 && p < end && *p == '"') {
+            StrBuf val; sb_init(&val, 64);
+            q = parse_json_string(p, end, &val);
+            if (q) { free(tc->name); tc->name = val.data; p = q; }
+            else sb_free(&val);
+        } else if (strcmp(key.data, "arguments") == 0) {
+            if (p < end && *p == '"') {
+                StrBuf val; sb_init(&val, 128);
+                q = parse_json_string(p, end, &val);
+                if (q) { free(tc->arguments); tc->arguments = val.data; p = q; }
+                else sb_free(&val);
+            } else {
+                const char *ve = skip_json_value(p, end);
+                free(tc->arguments);
+                tc->arguments = dup_slice(p, (size_t)(ve - p));
+                p = ve;
+            }
+        } else {
+            p = skip_json_value(p, end);
+        }
+        sb_free(&key);
+    }
+}
+
+static void parse_tool_calls_array(const char *p, const char *end, ChatMsg *m) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != '[') return;
+    p++;
+    int cap = 4;
+    m->tool_calls = (ToolCallSpec *)calloc((size_t)cap, sizeof(ToolCallSpec));
+    m->n_tool_calls = 0;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '{') { p = skip_json_value(p, end); continue; }
+        const char *obj_end = skip_json_value(p, end);
+        ToolCallSpec tc;
+        memset(&tc, 0, sizeof(tc));
+        /* Support both {"function":{"name":...,"arguments":...}} and flat {"name":...,"arguments":...} */
+        const char *q = p + 1;
+        while (q < obj_end) {
+            q = skip_ws(q, obj_end);
+            if (q >= obj_end || *q == '}') break;
+            if (*q == ',') { q++; continue; }
+            StrBuf key; sb_init(&key, 32);
+            const char *r = parse_json_string(q, obj_end, &key);
+            if (!r) { sb_free(&key); break; }
+            q = skip_ws(r, obj_end);
+            if (q < obj_end && *q == ':') q++;
+            q = skip_ws(q, obj_end);
+            if (strcmp(key.data, "function") == 0 && q < obj_end && *q == '{') {
+                const char *fe = skip_json_value(q, obj_end);
+                parse_fn_object(q, fe, &tc);
+                q = fe;
+            } else if (strcmp(key.data, "name") == 0 && q < obj_end && *q == '"') {
+                StrBuf val; sb_init(&val, 64);
+                r = parse_json_string(q, obj_end, &val);
+                if (r) { free(tc.name); tc.name = val.data; q = r; }
+                else sb_free(&val);
+            } else if (strcmp(key.data, "arguments") == 0) {
+                if (q < obj_end && *q == '"') {
+                    StrBuf val; sb_init(&val, 128);
+                    r = parse_json_string(q, obj_end, &val);
+                    if (r) { free(tc.arguments); tc.arguments = val.data; q = r; }
+                    else sb_free(&val);
+                } else {
+                    const char *ve = skip_json_value(q, obj_end);
+                    free(tc.arguments);
+                    tc.arguments = dup_slice(q, (size_t)(ve - q));
+                    q = ve;
+                }
+            } else {
+                q = skip_json_value(q, obj_end);
+            }
+            sb_free(&key);
+        }
+        if (tc.name) {
+            if (!tc.arguments) tc.arguments = dup_slice("{}", 2);
+            if (m->n_tool_calls >= cap) {
+                cap *= 2;
+                m->tool_calls = (ToolCallSpec *)realloc(m->tool_calls, (size_t)cap * sizeof(ToolCallSpec));
+            }
+            m->tool_calls[m->n_tool_calls++] = tc;
+        } else {
+            free(tc.arguments);
+        }
+        p = obj_end;
+    }
+}
+
+static void parse_messages_array(const char *p, const char *end, InferReq *req) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != '[') return;
+    p++;
+    int cap = 8;
+    req->msgs = (ChatMsg *)calloc((size_t)cap, sizeof(ChatMsg));
+    req->n_msgs = 0;
+
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '{') { p = skip_json_value(p, end); continue; }
+        p++;
+
+        ChatMsg m;
+        memset(&m, 0, sizeof(m));
+        strcpy(m.role, "user");
+        StrBuf content;
+        sb_init(&content, 128);
+
+        while (p < end) {
+            p = skip_ws(p, end);
+            if (p >= end || *p == '}') { if (p < end) p++; break; }
+            if (*p == ',') { p++; continue; }
+            StrBuf key;
+            sb_init(&key, 32);
+            const char *q = parse_json_string(p, end, &key);
+            if (!q) { sb_free(&key); break; }
+            p = skip_ws(q, end);
+            if (p < end && *p == ':') p++;
+            p = skip_ws(p, end);
+
+            if (strcmp(key.data, "role") == 0 && p < end && *p == '"') {
+                StrBuf val; sb_init(&val, 16);
+                q = parse_json_string(p, end, &val);
+                if (q) {
+                    strncpy(m.role, val.data, sizeof(m.role) - 1);
+                    p = q;
+                }
+                sb_free(&val);
+            } else if (strcmp(key.data, "content") == 0 && p < end && *p == '"') {
+                content.len = 0; content.data[0] = '\0';
+                q = parse_json_string(p, end, &content);
+                if (q) p = q;
+            } else if (strcmp(key.data, "tool_calls") == 0 && p < end && *p == '[') {
+                const char *ae = skip_json_value(p, end);
+                parse_tool_calls_array(p, ae, &m);
+                p = ae;
+            } else {
+                p = skip_json_value(p, end);
+            }
+            sb_free(&key);
+        }
+
+        m.content = content.data;
+        if (req->n_msgs >= cap) {
+            cap *= 2;
+            req->msgs = (ChatMsg *)realloc(req->msgs, (size_t)cap * sizeof(ChatMsg));
+        }
+        req->msgs[req->n_msgs++] = m;
+    }
+}
+
+static void parse_infer_json(const char *body, size_t len, InferReq *req) {
+    memset(req, 0, sizeof(*req));
+    req->max_tokens  = 256;
+    req->temperature = 0.0f;
+    req->top_p       = 0.95f;
+    req->stream      = 0;
+    req->think       = 0;
+    req->seed        = (uint64_t)GetTickCount64() | 1ULL;
+
+    const char *p = body, *end = body + len;
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') return;
+    p++;
+
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        StrBuf key; sb_init(&key, 32);
+        const char *q = parse_json_string(p, end, &key);
+        if (!q) { sb_free(&key); break; }
+        p = skip_ws(q, end);
+        if (p < end && *p == ':') p++;
+        p = skip_ws(p, end);
+
+        if (strcmp(key.data, "messages") == 0) {
+            const char *arr_end = skip_json_value(p, end);
+            parse_messages_array(p, arr_end, req);
+            p = arr_end;
+        } else if (strcmp(key.data, "tools") == 0 && p < end && *p == '[') {
+            const char *arr_end = skip_json_value(p, end);
+            parse_tools_array(p, arr_end, req);
+            p = arr_end;
+        } else if (strcmp(key.data, "prompt") == 0 && p < end && *p == '"') {
+            StrBuf val; sb_init(&val, 128);
+            q = parse_json_string(p, end, &val);
+            if (q) {
+                free(req->prompt);
+                req->prompt = val.data;
+                p = q;
+            } else {
+                sb_free(&val);
+            }
+        } else if (strcmp(key.data, "max_tokens") == 0 || strcmp(key.data, "max_completion_tokens") == 0) {
+            req->max_tokens = atoi(p);
+            if (req->max_tokens < 1) req->max_tokens = 1;
+            if (req->max_tokens > 4096) req->max_tokens = 4096;
+            p = skip_json_value(p, end);
+        } else if (strcmp(key.data, "temperature") == 0) {
+            req->temperature = (float)atof(p);
+            p = skip_json_value(p, end);
+        } else if (strcmp(key.data, "top_p") == 0) {
+            req->top_p = (float)atof(p);
+            p = skip_json_value(p, end);
+        } else if (strcmp(key.data, "stream") == 0) {
+            req->stream = (p < end && *p == 't') ? 1 : 0;
+            p = skip_json_value(p, end);
+        } else if (strcmp(key.data, "think") == 0) {
+            req->think = (p < end && (*p == 't' || *p == '1')) ? 1 : 0;
+            p = skip_json_value(p, end);
+        } else if (strcmp(key.data, "seed") == 0) {
+            req->seed = (uint64_t)_strtoui64(p, NULL, 10);
+            if (req->seed == 0) req->seed = 1;
+            p = skip_json_value(p, end);
+        } else {
+            p = skip_json_value(p, end);
+        }
+        sb_free(&key);
+    }
+}
+
+/* ============================================================================
+ * Socket I/O helpers
+ * ============================================================================ */
+static int send_all(SOCKET s, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, buf + sent, (int)(len - sent), 0);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static void send_http_response(SOCKET s, int code, const char *status,
+                               const char *ctype, const char *body, size_t body_len) {
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %llu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Connection: close\r\n\r\n",
+        code, status, ctype, (unsigned long long)body_len);
+    send_all(s, hdr, (size_t)hlen);
+    if (body && body_len > 0) send_all(s, body, body_len);
+}
+
+static void send_sse_headers(SOCKET s) {
+    const char *hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n";
+    send_all(s, hdr, strlen(hdr));
+}
+
+/* ============================================================================
+ * Qwen3 Official ChatML + Tool-Calling tokenization & inference runner
+ * ============================================================================ */
+static uint64_t append_bpe(const char *s, size_t len, uint32_t *out, uint64_t n, uint64_t max_toks) {
+    if (!s || len == 0 || n + 16 >= max_toks) return n;
+    return n + asm_tok_encode_bpe((const uint8_t *)s, (uint64_t)len, out + n, max_toks - n - 16);
+}
+
+static uint64_t append_bpe_cstr(const char *s, uint32_t *out, uint64_t n, uint64_t max_toks) {
+    return append_bpe(s, s ? strlen(s) : 0, out, n, max_toks);
+}
+
+static uint64_t build_prompt_tokens(const InferReq *req, int is_chat, uint32_t *out, uint64_t max_toks) {
+    uint64_t n = 0;
+    if (!is_chat) {
+        const char *p = req->prompt ? req->prompt : "";
+        return asm_tok_encode_bpe((const uint8_t *)p, strlen(p), out, max_toks);
+    }
+
+    int start_idx = 0;
+    int has_first_sys = (req->n_msgs > 0 && strcmp(req->msgs[0].role, "system") == 0);
+
+    /* Official Qwen3 system header + <tools> block (exact special token IDs) */
+    if (req->n_tools > 0) {
+        if (n + 16 < max_toks) {
+            out[n++] = TOK_IM_START;
+            out[n++] = TOK_SYSTEM;
+            out[n++] = TOK_NL;
+        }
+        if (has_first_sys) {
+            n = append_bpe_cstr(req->msgs[0].content, out, n, max_toks);
+            n = append_bpe_cstr("\n\n", out, n, max_toks);
+            start_idx = 1;
+        }
+        n = append_bpe_cstr(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+            out, n, max_toks);
+        for (int t = 0; t < req->n_tools; t++) {
+            n = append_bpe_cstr("\n", out, n, max_toks);
+            n = append_bpe_cstr(req->tools_raw[t], out, n, max_toks);
+        }
+        n = append_bpe_cstr(
+            "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n",
+            out, n, max_toks);
+        if (n + 16 < max_toks) out[n++] = TOK_TOOL_CALL_START;
+        n = append_bpe_cstr("\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n", out, n, max_toks);
+        if (n + 16 < max_toks) {
+            out[n++] = TOK_TOOL_CALL_END;
+            out[n++] = TOK_IM_END;
+            out[n++] = TOK_NL;
+        }
+    } else if (has_first_sys) {
+        if (n + 16 < max_toks) {
+            out[n++] = TOK_IM_START;
+            out[n++] = TOK_SYSTEM;
+            out[n++] = TOK_NL;
+        }
+        n = append_bpe_cstr(req->msgs[0].content, out, n, max_toks);
+        if (n + 16 < max_toks) {
+            out[n++] = TOK_IM_END;
+            out[n++] = TOK_NL;
+        }
+        start_idx = 1;
+    }
+
+    for (int i = start_idx; i < req->n_msgs; i++) {
+        if (n + 16 >= max_toks) break;
+        const ChatMsg *m = &req->msgs[i];
+
+        if (strcmp(m->role, "tool") == 0) {
+            int prev_is_tool = (i > start_idx && strcmp(req->msgs[i - 1].role, "tool") == 0);
+            int next_is_tool = (i + 1 < req->n_msgs && strcmp(req->msgs[i + 1].role, "tool") == 0);
+            if (!prev_is_tool) {
+                out[n++] = TOK_IM_START;
+                out[n++] = TOK_USER;
+            }
+            if (n + 16 < max_toks) {
+                out[n++] = TOK_NL;
+                out[n++] = TOK_TOOL_RESP_START;
+                out[n++] = TOK_NL;
+            }
+            n = append_bpe_cstr(m->content, out, n, max_toks);
+            if (n + 16 < max_toks) {
+                out[n++] = TOK_NL;
+                out[n++] = TOK_TOOL_RESP_END;
+            }
+            if (!next_is_tool && n + 16 < max_toks) {
+                out[n++] = TOK_IM_END;
+                out[n++] = TOK_NL;
+            }
+            continue;
+        }
+
+        uint32_t role_tok = TOK_USER;
+        if (strcmp(m->role, "system") == 0) role_tok = TOK_SYSTEM;
+        else if (strcmp(m->role, "assistant") == 0) role_tok = TOK_ASSISTANT;
+
+        out[n++] = TOK_IM_START;
+        out[n++] = role_tok;
+        out[n++] = TOK_NL;
+
+        const char *c = m->content ? m->content : "";
+        size_t clen = strlen(c);
+        if (clen > 0) n = append_bpe(c, clen, out, n, max_toks);
+
+        if (role_tok == TOK_ASSISTANT && m->n_tool_calls > 0) {
+            for (int tc = 0; tc < m->n_tool_calls; tc++) {
+                if ((tc == 0 && clen > 0) || tc > 0) {
+                    if (n + 16 < max_toks) out[n++] = TOK_NL;
+                }
+                if (n + 16 < max_toks) out[n++] = TOK_TOOL_CALL_START;
+                StrBuf call_json;
+                sb_init(&call_json, 128);
+                sb_append(&call_json, "\n{\"name\": \"");
+                sb_append_json_escaped(&call_json, (const uint8_t *)m->tool_calls[tc].name,
+                                       strlen(m->tool_calls[tc].name));
+                sb_append(&call_json, "\", \"arguments\": ");
+                sb_append(&call_json, m->tool_calls[tc].arguments ? m->tool_calls[tc].arguments : "{}");
+                sb_append(&call_json, "}\n");
+                n = append_bpe(call_json.data, call_json.len, out, n, max_toks);
+                sb_free(&call_json);
+                if (n + 16 < max_toks) out[n++] = TOK_TOOL_CALL_END;
+            }
+        }
+
+        if (n + 16 < max_toks) {
+            out[n++] = TOK_IM_END;
+            out[n++] = TOK_NL;
+        }
+    }
+
+    if (n + 10 < max_toks) {
+        out[n++] = TOK_IM_START;
+        out[n++] = TOK_ASSISTANT;
+        out[n++] = TOK_NL;
+        if (!req->think) {
+            out[n++] = TOK_THINK_START;
+            out[n++] = TOK_NL2;
+            out[n++] = TOK_THINK_END;
+            out[n++] = TOK_NL2;
+        }
+    }
+    return n;
+}
+
+static double now_ms(void) {
+    static LARGE_INTEGER freq = {0};
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
+static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
+    if (!g_model_loaded) {
+        const char *err = "{\"error\":{\"message\":\"No model loaded. Run with -m <model.asmbin> or pack into single exe.\",\"type\":\"not_implemented\"}}";
+        send_http_response(sock, 501, "Not Implemented", "application/json", err, strlen(err));
+        return;
+    }
+
+    EnterCriticalSection(&g_infer_lock);
+
+    uint64_t max_seq = g_info.max_seq;
+    if (max_seq > MAX_CTX_LIMIT) max_seq = MAX_CTX_LIMIT;
+
+    static uint32_t prompt_toks[MAX_CTX_LIMIT];
+    uint64_t n_prompt = build_prompt_tokens(req, is_chat, prompt_toks, max_seq - 4);
+    if (n_prompt == 0) {
+        prompt_toks[0] = TOK_NL;
+        n_prompt = 1;
+    }
+
+    /* Prefix KV-cache reuse: find common prefix with previous sequence */
+    uint64_t reuse = 0;
+    uint64_t min_len = (n_prompt - 1 < g_kv_len) ? (n_prompt - 1) : g_kv_len;
+    while (reuse < min_len && g_kv_tokens[reuse] == prompt_toks[reuse]) {
+        reuse++;
+    }
+
+    double t0 = now_ms();
+    for (uint64_t i = reuse; i < n_prompt; i++) {
+        int want_logits = (i + 1 == n_prompt) ? 1 : 0;
+        asm_transformer_forward(prompt_toks[i], i, want_logits);
+        g_kv_tokens[i] = prompt_toks[i];
+    }
+    g_kv_len = n_prompt;
+    double t_prefill = now_ms() - t0;
+
+    uint64_t rng = req->seed ? req->seed : 42ULL;
+    uint64_t pos = n_prompt;
+    int max_gen = req->max_tokens;
+    if (pos + (uint64_t)max_gen > max_seq) {
+        max_gen = (int)(max_seq - pos);
+        if (max_gen < 1) max_gen = 1;
+    }
+
+    if (req->stream) send_sse_headers(sock);
+
+    StrBuf full_out;
+    sb_init(&full_out, 512);
+    StrBuf chunk;
+    sb_init(&chunk, 256);
+
+    double t_dec0 = now_ms();
+    int n_gen = 0;
+    const char *finish_reason = "length";
+    uint8_t utf8_pend[8];
+    size_t  utf8_plen = 0;
+
+    for (int step = 0; step < max_gen; step++) {
+        uint64_t next_tok;
+        if (req->temperature <= 0.0f) {
+            next_tok = asm_argmax_f32(g_info.logits, g_info.vocab_size);
+        } else {
+            next_tok = asm_sample_top_p(g_info.logits, g_info.probs, g_info.vocab_size,
+                                        req->temperature, req->top_p, &rng);
+        }
+
+        if (next_tok == g_info.eos_1 || next_tok == g_info.eos_2) {
+            finish_reason = "stop";
+            break;
+        }
+
+        const uint8_t *piece = NULL;
+        uint64_t plen = 0;
+        asm_tok_get_piece((uint32_t)next_tok, &piece, &plen);
+        n_gen++;
+
+        if (piece && plen > 0) {
+            if (req->stream) {
+                /* Buffer incomplete trailing UTF-8 multi-byte sequences across BPE tokens */
+                StrBuf emit;
+                sb_init(&emit, utf8_plen + (size_t)plen);
+                if (utf8_plen > 0) {
+                    sb_append_mem(&emit, (const char *)utf8_pend, utf8_plen);
+                    utf8_plen = 0;
+                }
+                sb_append_mem(&emit, (const char *)piece, (size_t)plen);
+
+                size_t valid_len = emit.len;
+                if (valid_len > 0) {
+                    /* Scan back up to 3 bytes to check if tail is an incomplete UTF-8 lead/cont */
+                    size_t tail = valid_len;
+                    size_t back = 0;
+                    while (tail > 0 && back < 3 && (((uint8_t)emit.data[tail - 1]) & 0xC0) == 0x80) {
+                        tail--;
+                        back++;
+                    }
+                    if (tail > 0) {
+                        uint8_t lead = (uint8_t)emit.data[tail - 1];
+                        size_t need = 1;
+                        if ((lead & 0x80) == 0x00) need = 1;
+                        else if ((lead & 0xE0) == 0xC0) need = 2;
+                        else if ((lead & 0xF0) == 0xE0) need = 3;
+                        else if ((lead & 0xF8) == 0xF0) need = 4;
+                        size_t have = valid_len - (tail - 1);
+                        if (have < need && have < sizeof(utf8_pend)) {
+                            valid_len = tail - 1;
+                            memcpy(utf8_pend, emit.data + valid_len, have);
+                            utf8_plen = have;
+                        }
+                    }
+                }
+
+                if (valid_len > 0) {
+                    chunk.len = 0; chunk.data[0] = '\0';
+                    if (is_chat) {
+                        sb_append(&chunk, "data: {\"id\":\"chatcmpl-asm\",\"object\":\"chat.completion.chunk\",\"model\":\"");
+                        sb_append(&chunk, g_model_name);
+                        sb_append(&chunk, "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+                    } else {
+                        sb_append(&chunk, "data: {\"id\":\"cmpl-asm\",\"object\":\"text_completion\",\"model\":\"");
+                        sb_append(&chunk, g_model_name);
+                        sb_append(&chunk, "\",\"choices\":[{\"index\":0,\"text\":\"");
+                    }
+                    sb_append_json_escaped(&chunk, (const uint8_t *)emit.data, valid_len);
+                    sb_append(&chunk, is_chat ? "\"},\"finish_reason\":null}]}\n\n" : "\",\"finish_reason\":null}]}\n\n");
+                    int s_rc = send_all(sock, chunk.data, chunk.len);
+                    sb_free(&emit);
+                    if (s_rc != 0) break;
+                } else {
+                    sb_free(&emit);
+                }
+            } else {
+                sb_append_mem(&full_out, (const char *)piece, (size_t)plen);
+            }
+        }
+
+        if (step + 1 < max_gen && pos < max_seq) {
+            asm_transformer_forward((uint32_t)next_tok, pos, 1);
+            g_kv_tokens[pos] = (uint32_t)next_tok;
+            pos++;
+            g_kv_len = pos;
+        }
+    }
+
+    double t_dec = now_ms() - t_dec0;
+    double tok_s = (t_dec > 0.0) ? ((double)n_gen * 1000.0 / t_dec) : 0.0;
+    printf("[infer] prompt=%llu (cached=%llu) gen=%d prefill=%.1fms decode=%.1fms (%.1f tok/s)\n",
+           (unsigned long long)n_prompt, (unsigned long long)reuse, n_gen, t_prefill, t_dec, tok_s);
+    fflush(stdout);
+
+    if (req->stream) {
+        char tail[320];
+        if (is_chat) {
+            snprintf(tail, sizeof(tail),
+                "data: {\"id\":\"chatcmpl-asm\",\"object\":\"chat.completion.chunk\",\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+                "\"timings\":{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.1f}}\n\n"
+                "data: [DONE]\n\n",
+                g_model_name, finish_reason, t_prefill, t_dec, tok_s);
+        } else {
+            snprintf(tail, sizeof(tail),
+                "data: {\"id\":\"cmpl-asm\",\"object\":\"text_completion\",\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"%s\"}]}\n\n"
+                "data: [DONE]\n\n",
+                g_model_name, finish_reason);
+        }
+        send_all(sock, tail, strlen(tail));
+    } else {
+        StrBuf resp;
+        sb_init(&resp, full_out.len + 1024);
+        char numbuf[256];
+        if (is_chat) {
+            /* Split optional <think>...</think> reasoning and extract <tool_call>...</tool_call> blocks */
+            const char *txt = full_out.data;
+            size_t txt_len = full_out.len;
+            const char *think_start = NULL;
+            size_t think_len = 0;
+
+            const char *te = strstr(txt, "</think>");
+            if (te) {
+                const char *ts = strstr(txt, "<think>");
+                if (ts && ts < te) {
+                    think_start = ts + 7;
+                    while (think_start < te && (*think_start == '\n' || *think_start == '\r')) think_start++;
+                    const char *te_trim = te;
+                    while (te_trim > think_start && (te_trim[-1] == '\n' || te_trim[-1] == '\r')) te_trim--;
+                    think_len = (size_t)(te_trim - think_start);
+                } else {
+                    think_start = txt;
+                    const char *te_trim = te;
+                    while (te_trim > think_start && (te_trim[-1] == '\n' || te_trim[-1] == '\r')) te_trim--;
+                    think_len = (size_t)(te_trim - think_start);
+                }
+                txt = te + 8;
+                while (*txt == '\n' || *txt == '\r' || *txt == ' ') txt++;
+                txt_len = strlen(txt);
+            }
+
+            /* Extract all <tool_call>...</tool_call> entries */
+            ToolCallSpec parsed_calls[32];
+            int n_parsed = 0;
+            StrBuf visible;
+            sb_init(&visible, txt_len + 16);
+
+            const char *cur = txt;
+            const char *endp = txt + txt_len;
+            while (cur < endp) {
+                const char *tc_open = strstr(cur, "<tool_call>");
+                if (!tc_open || tc_open >= endp) {
+                    sb_append_mem(&visible, cur, (size_t)(endp - cur));
+                    break;
+                }
+                if (tc_open > cur) {
+                    sb_append_mem(&visible, cur, (size_t)(tc_open - cur));
+                }
+                const char *inner = tc_open + 11;
+                const char *tc_close = strstr(inner, "</tool_call>");
+                const char *inner_end = (tc_close && tc_close <= endp) ? tc_close : endp;
+                if (n_parsed < 32) {
+                    ToolCallSpec tc;
+                    memset(&tc, 0, sizeof(tc));
+                    parse_fn_object(inner, inner_end, &tc);
+                    if (tc.name) {
+                        if (!tc.arguments) tc.arguments = dup_slice("{}", 2);
+                        parsed_calls[n_parsed++] = tc;
+                    } else {
+                        free(tc.arguments);
+                    }
+                }
+                cur = tc_close ? (tc_close + 12) : endp;
+            }
+
+            /* Trim visible text whitespace */
+            const char *vis_s = visible.data;
+            size_t vis_l = visible.len;
+            while (vis_l > 0 && (*vis_s == ' ' || *vis_s == '\n' || *vis_s == '\r' || *vis_s == '\t')) { vis_s++; vis_l--; }
+            while (vis_l > 0 && (vis_s[vis_l - 1] == ' ' || vis_s[vis_l - 1] == '\n' || vis_s[vis_l - 1] == '\r' || vis_s[vis_l - 1] == '\t')) vis_l--;
+
+            const char *out_finish = (n_parsed > 0) ? "tool_calls" : finish_reason;
+
+            sb_append(&resp, "{\"id\":\"chatcmpl-asm\",\"object\":\"chat.completion\",\"model\":\"");
+            sb_append(&resp, g_model_name);
+            sb_append(&resp, "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            if (n_parsed > 0 && vis_l == 0) {
+                sb_append(&resp, "null");
+            } else {
+                sb_append(&resp, "\"");
+                sb_append_json_escaped(&resp, (const uint8_t *)vis_s, vis_l);
+                sb_append(&resp, "\"");
+            }
+            if (think_start && think_len > 0) {
+                sb_append(&resp, ",\"reasoning_content\":\"");
+                sb_append_json_escaped(&resp, (const uint8_t *)think_start, think_len);
+                sb_append(&resp, "\"");
+            }
+            if (n_parsed > 0) {
+                sb_append(&resp, ",\"tool_calls\":[");
+                for (int ci = 0; ci < n_parsed; ci++) {
+                    char cid[128];
+                    snprintf(cid, sizeof(cid), "%s{\"id\":\"call_%d\",\"type\":\"function\",\"function\":{\"name\":\"",
+                             ci > 0 ? "," : "", ci);
+                    sb_append(&resp, cid);
+                    sb_append_json_escaped(&resp, (const uint8_t *)parsed_calls[ci].name, strlen(parsed_calls[ci].name));
+                    sb_append(&resp, "\",\"arguments\":\"");
+                    sb_append_json_escaped(&resp, (const uint8_t *)parsed_calls[ci].arguments, strlen(parsed_calls[ci].arguments));
+                    sb_append(&resp, "\"}}");
+                    free(parsed_calls[ci].name);
+                    free(parsed_calls[ci].arguments);
+                }
+                sb_append(&resp, "]");
+            }
+            snprintf(numbuf, sizeof(numbuf),
+                "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%llu,\"completion_tokens\":%d,\"total_tokens\":%llu},"
+                "\"timings\":{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.1f}}",
+                out_finish, (unsigned long long)n_prompt, n_gen,
+                (unsigned long long)(n_prompt + (uint64_t)n_gen), t_prefill, t_dec, tok_s);
+            sb_append(&resp, numbuf);
+            sb_free(&visible);
+        } else {
+            sb_append(&resp, "{\"id\":\"cmpl-asm\",\"object\":\"text_completion\",\"model\":\"");
+            sb_append(&resp, g_model_name);
+            sb_append(&resp, "\",\"choices\":[{\"index\":0,\"text\":\"");
+            sb_append_json_escaped(&resp, (const uint8_t *)full_out.data, full_out.len);
+            snprintf(numbuf, sizeof(numbuf),
+                "\",\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%llu,\"completion_tokens\":%d,\"total_tokens\":%llu},"
+                "\"timings\":{\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"tok_per_sec\":%.1f}}",
+                finish_reason, (unsigned long long)n_prompt, n_gen,
+                (unsigned long long)(n_prompt + (uint64_t)n_gen), t_prefill, t_dec, tok_s);
+            sb_append(&resp, numbuf);
+        }
+        send_http_response(sock, 200, "OK", "application/json; charset=utf-8", resp.data, resp.len);
+        sb_free(&resp);
+    }
+
+    sb_free(&chunk);
+    sb_free(&full_out);
+    LeaveCriticalSection(&g_infer_lock);
+}
+
+/* ============================================================================
+ * Embedded lightweight Web Chat UI (GET /)
+ * ============================================================================ */
+static const char INDEX_HTML[] =
+"<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
+"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>llm-serv (llm.asm)</title><style>"
+"*{box-sizing:border-box}body{margin:0;background:#0f1117;color:#e6edf3;font:14px/1.6 system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}"
+"header{padding:10px 16px;background:#161b22;border-bottom:1px solid #30363d;display:flex;align-items:center;gap:12px;flex-wrap:wrap}"
+"header b{color:#58a6ff;font-size:15px}header .meta{color:#8b949e;font-size:12px;margin-left:auto}"
+"#log{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px;max-width:900px;width:100%;margin:0 auto}"
+".msg{padding:10px 14px;border-radius:10px;white-space:pre-wrap;word-break:break-word;max-width:85%}"
+".user{align-self:flex-end;background:#1f6feb;color:#fff}.assistant{align-self:flex-start;background:#161b22;border:1px solid #30363d}"
+"footer{padding:12px 16px;background:#161b22;border-top:1px solid #30363d}"
+".bar{max-width:900px;margin:0 auto;display:flex;gap:8px;align-items:center}"
+"textarea{flex:1;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:8px 10px;font:inherit;resize:none;height:44px}"
+"button{background:#238636;color:#fff;border:0;border-radius:8px;padding:10px 16px;cursor:pointer;font-weight:600}button:disabled{opacity:.5}"
+".opt{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:4px 8px;font-size:12px}"
+"</style></head><body>"
+"<header><b>llm-serv</b><span id='st' class='meta'>loading...</span>"
+"<label style='font-size:12px'><input id='tk' type='checkbox'> think</label>"
+"<button class='opt' onclick='clr()'>Clear</button></header>"
+"<div id='log'></div>"
+"<footer><div class='bar'><textarea id='in' placeholder='Message (Enter to send, Shift+Enter newline)'></textarea>"
+"<button id='btn' onclick='go()'>Send</button></div></footer><script>"
+"const log=document.getElementById('log'),inp=document.getElementById('in'),btn=document.getElementById('btn'),st=document.getElementById('st');"
+"let msgs=[];fetch('/health').then(r=>r.json()).then(d=>{st.textContent=d.model+(d.model_loaded?' | '+d.threads+'T | ctx='+d.ctx:' | NO MODEL');});"
+"function add(r,t){const d=document.createElement('div');d.className='msg '+r;d.textContent=t;log.appendChild(d);log.scrollTop=log.scrollHeight;return d;}"
+"function clr(){msgs=[];log.innerHTML='';}"
+"inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();go();}});"
+"async function go(){const t=inp.value.trim();if(!t||btn.disabled)return;inp.value='';msgs.push({role:'user',content:t});add('user',t);"
+"const el=add('assistant','');btn.disabled=true;let acc='';try{const r=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},"
+"body:JSON.stringify({model:'Qwen3-0.6B',messages:msgs,max_tokens:512,temperature:0,stream:true,think:document.getElementById('tk').checked})});"
+"if(!r.ok){el.textContent='Error '+r.status+': '+await r.text();return;}"
+"const rd=r.body.getReader(),dec=new TextDecoder();let buf='';"
+"while(true){const{value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});"
+"const lines=buf.split('\\n');buf=lines.pop();for(const ln of lines){if(!ln.startsWith('data: '))continue;const s=ln.slice(6).trim();"
+"if(s==='[DONE]')break;try{const j=JSON.parse(s);const c=j.choices?.[0]?.delta?.content;if(c){acc+=c;el.textContent=acc;log.scrollTop=log.scrollHeight;}"
+"if(j.timings)st.textContent='Qwen3-0.6B | '+j.timings.tok_per_sec+' tok/s | prefill '+j.timings.prefill_ms+'ms';}catch{}}}"
+"msgs.push({role:'assistant',content:acc});}catch(e){el.textContent='Error: '+e;}finally{btn.disabled=false;inp.focus();}}"
+"</script></body></html>";
+
+/* ============================================================================
+ * HTTP request reader & router
+ * ============================================================================ */
+static void handle_client(SOCKET sock) {
+    DWORD tv = 30000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+
+    StrBuf raw;
+    sb_init(&raw, 4096);
+    char tmp[4096];
+    char *hdr_end = NULL;
+    size_t content_len = 0;
+
+    for (;;) {
+        int n = recv(sock, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        sb_append_mem(&raw, tmp, (size_t)n);
+        if (!hdr_end) {
+            hdr_end = strstr(raw.data, "\r\n\r\n");
+            if (hdr_end) {
+                const char *cl = raw.data;
+                while (cl < hdr_end) {
+                    if (_strnicmp(cl, "Content-Length:", 15) == 0) {
+                        content_len = (size_t)_strtoui64(cl + 15, NULL, 10);
+                        break;
+                    }
+                    const char *nl = strstr(cl, "\r\n");
+                    if (!nl || nl >= hdr_end) break;
+                    cl = nl + 2;
+                }
+            }
+        }
+        if (hdr_end) {
+            size_t body_have = raw.len - (size_t)((hdr_end + 4) - raw.data);
+            if (body_have >= content_len) break;
+        }
+        if (raw.len > 4 * 1024 * 1024) break;
+    }
+
+    if (!hdr_end) {
+        sb_free(&raw);
+        closesocket(sock);
+        return;
+    }
+
+    char method[16] = {0}, path[256] = {0};
+    sscanf(raw.data, "%15s %255s", method, path);
+    char *qmark = strchr(path, '?');
+    if (qmark) *qmark = '\0';
+
+    const char *body = hdr_end + 4;
+    size_t body_len = raw.len - (size_t)(body - raw.data);
+    if (body_len > content_len) body_len = content_len;
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        send_http_response(sock, 204, "No Content", "text/plain", "", 0);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) {
+        send_http_response(sock, 200, "OK", "text/html; charset=utf-8", INDEX_HTML, sizeof(INDEX_HTML) - 1);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+        char buf[320];
+        int n = snprintf(buf, sizeof(buf),
+            "{\"status\":\"ok\",\"engine\":\"llm.asm (pure x86-64 AVX2+FMA+F16C)\","
+            "\"model\":\"%s\",\"model_loaded\":%s,\"threads\":%d,\"ctx\":%llu}",
+            g_model_name, g_model_loaded ? "true" : "false",
+            g_threads, (unsigned long long)(g_model_loaded ? g_info.max_seq : g_ctx_len));
+        send_http_response(sock, 200, "OK", "application/json", buf, (size_t)n);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
+        char buf[384];
+        int n = snprintf(buf, sizeof(buf),
+            "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"owned_by\":\"llm.asm\"}]}",
+            g_model_name);
+        send_http_response(sock, 200, "OK", "application/json", buf, (size_t)n);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0) {
+        InferReq req;
+        parse_infer_json(body, body_len, &req);
+        handle_inference(sock, &req, 1);
+        infer_req_free(&req);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/completions") == 0) {
+        InferReq req;
+        parse_infer_json(body, body_len, &req);
+        handle_inference(sock, &req, 0);
+        infer_req_free(&req);
+    } else {
+        const char *nf = "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}";
+        send_http_response(sock, 404, "Not Found", "application/json", nf, strlen(nf));
+    }
+
+    sb_free(&raw);
+    closesocket(sock);
+}
+
+static DWORD WINAPI client_thread_proc(LPVOID arg) {
+    SOCKET s = (SOCKET)(uintptr_t)arg;
+    handle_client(s);
+    return 0;
+}
+
+static void print_usage(const char *argv0) {
+    printf("llm-serv — Ultra-compact single-EXE mini LLM server (llm.asm)\n"
+           "Usage: %s [options]\n"
+           "  -m <path>        External .asmbin model (default: embedded in self .exe)\n"
+           "  --host <addr>    Bind address (default: 127.0.0.1)\n"
+           "  --port <port>    Listen port  (default: 8080)\n"
+           "  -t <threads>     Worker threads (default: 16)\n"
+           "  -c <ctx>         KV-cache context length (default: 2048)\n"
+           "  --model-name <n> Model ID reported by /v1/models (default: Qwen3-0.6B)\n"
+           "  -h, --help       Show this help\n", argv0);
+}
+
+int main(int argc, char **argv) {
+    const char *model_path = NULL;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    g_threads = (int)si.dwNumberOfProcessors;
+    if (g_threads > 16) g_threads = 16;
+    if (g_threads < 1) g_threads = 1;
+
+    for (int i = 1; i < argc; i++) {
+        if ((strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
+            strncpy(g_host, argv[++i], sizeof(g_host) - 1);
+        } else if ((strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
+            g_port = atoi(argv[++i]);
+        } else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--threads") == 0) && i + 1 < argc) {
+            g_threads = atoi(argv[++i]);
+        } else if ((strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--ctx") == 0) && i + 1 < argc) {
+            g_ctx_len = (uint64_t)_strtoui64(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--model-name") == 0 && i + 1 < argc) {
+            strncpy(g_model_name, argv[++i], sizeof(g_model_name) - 1);
+        }
+    }
+
+    SetConsoleOutputCP(CP_UTF8);
+    InitializeCriticalSection(&g_infer_lock);
+
+    double t0 = now_ms();
+    int lrc = load_model_file(model_path);
+    if (lrc < 0) {
+        fprintf(stderr, "[error] Failed to load model (rc=%d)\n", lrc);
+        return 1;
+    }
+
+    if (g_model_loaded) {
+        win_tp_init(g_threads);
+        printf("[llm-serv] Model loaded in %.1f ms: %s (%.2f MiB, %lluL, dim=%llu, ctx=%llu, %dT)\n",
+               now_ms() - t0, g_model_name, (double)g_model_size / (1024.0 * 1024.0),
+               (unsigned long long)g_info.n_layers, (unsigned long long)g_info.dim,
+               (unsigned long long)g_info.max_seq, g_tp_n);
+    } else {
+        printf("[llm-serv] Started in UI-only mode (no embedded model; pass -m <model.asmbin>)\n");
+    }
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "[error] WSAStartup failed\n");
+        return 1;
+    }
+
+    SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (srv == INVALID_SOCKET) {
+        fprintf(stderr, "[error] socket() failed\n");
+        return 1;
+    }
+
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((u_short)g_port);
+    if (inet_pton(AF_INET, g_host, &addr.sin_addr) != 1) {
+        fprintf(stderr, "[error] Invalid bind address: %s\n", g_host);
+        return 1;
+    }
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
+        fprintf(stderr, "[error] bind(%s:%d) failed (err=%d)\n", g_host, g_port, WSAGetLastError());
+        return 1;
+    }
+
+    if (listen(srv, 16) == SOCKET_ERROR) {
+        fprintf(stderr, "[error] listen() failed\n");
+        return 1;
+    }
+
+    printf("[llm-serv] Listening on http://%s:%d/\n", g_host, g_port);
+    printf("  Web UI : http://%s:%d/\n", g_host, g_port);
+    printf("  API    : POST http://%s:%d/v1/chat/completions\n", g_host, g_port);
+    printf("  Health : GET  http://%s:%d/health\n", g_host, g_port);
+    fflush(stdout);
+
+    for (;;) {
+        SOCKET cli = accept(srv, NULL, NULL);
+        if (cli == INVALID_SOCKET) continue;
+        HANDLE h = CreateThread(NULL, 0, client_thread_proc, (LPVOID)(uintptr_t)cli, 0, NULL);
+        if (h) CloseHandle(h);
+        else handle_client(cli);
+    }
+
+    closesocket(srv);
+    WSACleanup();
+    win_tp_shutdown();
+    unload_model();
+    DeleteCriticalSection(&g_infer_lock);
+    return 0;
+}
