@@ -54,7 +54,7 @@ if errorlevel 1 (
 python -m pip install -q numpy huggingface_hub
 if errorlevel 1 goto pip_install_failed
 
-echo [6/7] Preparing datasets and Qwen3-0.6B .asmbin model...
+echo [6/7] Preparing datasets and the Qwen3-0.6B / Qwen3.5-0.8B .asmbin models...
 if not exist "data" mkdir "data"
 if not exist "models" mkdir "models"
 if not exist "checkpoints" mkdir "checkpoints"
@@ -82,6 +82,18 @@ if not exist "models\qwen3-0.6b-q8_0.asmbin" (
     echo   Exported model already present: models\qwen3-0.6b-q8_0.asmbin
 )
 
+rem Qwen3.5-0.8B (hybrid Gated DeltaNet, .asmbin v3) for win-server\build.ps1 -Arch qwen35
+if not exist "models\qwen35-0.8b-q8_0-v3.asmbin" (
+    echo   Downloading Qwen/Qwen3.5-0.8B from Hugging Face ^(~1.7 GB, skips files already present^)...
+    python -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3.5-0.8B', local_dir=r'models\qwen3.5-0.8b-bf16', allow_patterns=['config.json','*.safetensors','model.safetensors.index.json','tokenizer.json','tokenizer_config.json','chat_template.jinja'])"
+    if errorlevel 1 goto model35_download_failed
+    echo   Exporting Qwen3.5-0.8B to models\qwen35-0.8b-q8_0-v3.asmbin ^(v3, Q8_0^)...
+    python scripts\export_weights.py --model-dir models\qwen3.5-0.8b-bf16 --out models\qwen35-0.8b-q8_0-v3.asmbin
+    if errorlevel 1 goto model35_export_failed
+) else (
+    echo   Exported model already present: models\qwen35-0.8b-q8_0-v3.asmbin
+)
+
 echo [7/7] Building pure x86-64 assembly binaries in WSL2 and running self-check...
 where wsl >nul 2>&1
 if errorlevel 1 goto wsl_missing
@@ -97,6 +109,7 @@ if not exist "build\test_math" goto selfcheck_failed
 if not exist "build\asm-llm-os.elf" goto selfcheck_failed
 if not exist "build\asm-gpt-train" goto selfcheck_failed
 if not exist "models\qwen3-0.6b-q8_0.asmbin" goto selfcheck_failed
+if not exist "models\qwen35-0.8b-q8_0-v3.asmbin" goto selfcheck_failed
 if not exist "data\tinyshakespeare.txt" goto selfcheck_failed
 
 echo.
@@ -126,6 +139,14 @@ exit /b 1
 
 :model_export_failed
 echo   [ERROR] Failed to export models\qwen3-0.6b-q8_0.asmbin.
+exit /b 1
+
+:model35_download_failed
+echo   [ERROR] Failed to download Qwen/Qwen3.5-0.8B from Hugging Face.
+exit /b 1
+
+:model35_export_failed
+echo   [ERROR] Failed to export models\qwen35-0.8b-q8_0-v3.asmbin.
 exit /b 1
 
 :wsl_missing
