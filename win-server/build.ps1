@@ -1,6 +1,12 @@
+# -Arch qwen3  (default): Qwen3 dense engine (.asmbin v1/v2/v4), Qwen3-0.6B
+#   -> build\llm-serv.exe, build\llm-serv-Qwen3-0_6B.exe
+# -Arch qwen35: Qwen3.5 hybrid engine (.asmbin v3: Gated DeltaNet + gated attention), Qwen3.5-0.8B
+#   -> build\llm-serv-qwen35.exe, build\llm-serv-Qwen3.5-0_8B.exe
 param(
-    [string]$Model = "models\qwen3-0.6b-q8_0.asmbin",
-    [string]$OutName = "llm-serv-Qwen3-0_6B.exe",
+    [ValidateSet("qwen3", "qwen35")]
+    [string]$Arch = "qwen3",
+    [string]$Model = "",
+    [string]$OutName = "",
     [switch]$BaseOnly,
     [switch]$Install,
     [string]$InstallDir = ""
@@ -11,21 +17,36 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 
 try {
-    $ObjDir = Join-Path $RepoRoot "build\win-server"
+    if ($Arch -eq "qwen35") {
+        if (-not $Model)   { $Model = "models\qwen35-0.8b-q8_0-v3.asmbin" }
+        if (-not $OutName) { $OutName = "llm-serv-Qwen3.5-0_8B.exe" }
+        $ObjName  = "win-server-qwen35"
+        $BaseName = "llm-serv-qwen35.exe"
+        # Same defines as `make os-qwen35` (the bare-metal qwen35 kernel); no Q1_0 in v3.
+        $AsmDefs  = "-f win64 -DBARE_METAL -DFAST_Q8=1 -DQWEN35=1 -Ishared/"
+        $ClDefs   = "/DQWEN35"
+    } else {
+        if (-not $Model)   { $Model = "models\qwen3-0.6b-q8_0.asmbin" }
+        if (-not $OutName) { $OutName = "llm-serv-Qwen3-0_6B.exe" }
+        $ObjName  = "win-server"
+        $BaseName = "llm-serv.exe"
+        # -DQ1_CPU: same as the Phase 1 default build (FAST_Q8=1, AVX2): .asmbin v4 Q1_0 models load too.
+        $AsmDefs  = "-f win64 -DBARE_METAL -DFAST_Q8=1 -DQ1_CPU -Ishared/"
+        $ClDefs   = ""
+    }
+    $ObjDir = Join-Path $RepoRoot ("build\" + $ObjName)
     New-Item -ItemType Directory -Force $ObjDir | Out-Null
 
-    Write-Host "[1/4] Assembling pure x86-64 AVX2+FMA+F16C inference engine + Win64 bridge (NASM)..."
+    Write-Host "[1/4] Assembling pure x86-64 AVX2+FMA+F16C inference engine + Win64 bridge (NASM, arch=$Arch)..."
     # Engine modules of shared/ (bare-metal flavour: no Linux syscalls; the
     # Win64 bridge supplies sys_mmap_anon / sys_munmap / tp_* callbacks).
     # The bridge reads g_ctx offsets from constants.inc, so it gets the same defines.
-    # -DQ1_CPU: same as the Phase 1 default build (FAST_Q8=1, AVX2): .asmbin v4 Q1_0 models load too.
-    $AsmDefs = "-f win64 -DBARE_METAL -DFAST_Q8=1 -DQ1_CPU -Ishared/"
     $AsmMods = @("math", "matmul", "tokenizer", "transformer", "pretok")
-    $nasmLines = @("set -e", "mkdir -p build/win-server")
+    $nasmLines = @("set -e", "mkdir -p build/$ObjName")
     foreach ($m in $AsmMods) {
-        $nasmLines += "nasm $AsmDefs shared/$m.asm -o build/win-server/$m.obj"
+        $nasmLines += "nasm $AsmDefs shared/$m.asm -o build/$ObjName/$m.obj"
     }
-    $nasmLines += "nasm $AsmDefs win-server/win_bridge.asm -o build/win-server/win_bridge.obj"
+    $nasmLines += "nasm $AsmDefs win-server/win_bridge.asm -o build/$ObjName/win_bridge.obj"
     $nasmCmd = $nasmLines -join " && "
     wsl -d Ubuntu --cd $RepoRoot -- bash -c $nasmCmd
     if ($LASTEXITCODE -ne 0) { throw "NASM assembly failed" }
@@ -41,10 +62,10 @@ try {
     # "'vswhere.exe' is not recognized".
     $env:PATH = (Split-Path $vswhere) + ";" + $env:PATH
 
-    Write-Host "[3/4] Compiling & linking compact Windows native build\llm-serv.exe..."
-    $AsmObjs = ($AsmMods | ForEach-Object { "build\win-server\$_.obj" }) -join " "
-    $BaseExe = Join-Path $RepoRoot "build\llm-serv.exe"
-    $clCmd = "`"$vcvars`" >nul && cl /nologo /utf-8 /O1 /Os /MT /W3 /GS- /Fobuild\win-server\ win-server\server.c build\win-server\win_bridge.obj $AsmObjs /Fe:`"$BaseExe`" /link /OPT:REF /OPT:ICF /SUBSYSTEM:CONSOLE ws2_32.lib synchronization.lib"
+    Write-Host "[3/4] Compiling & linking compact Windows native build\$BaseName..."
+    $AsmObjs = ($AsmMods | ForEach-Object { "build\$ObjName\$_.obj" }) -join " "
+    $BaseExe = Join-Path $RepoRoot ("build\" + $BaseName)
+    $clCmd = "`"$vcvars`" >nul && cl /nologo /utf-8 /O1 /Os /MT /W3 /GS- $ClDefs /Fobuild\$ObjName\ win-server\server.c build\$ObjName\win_bridge.obj $AsmObjs /Fe:`"$BaseExe`" /link /OPT:REF /OPT:ICF /SUBSYSTEM:CONSOLE ws2_32.lib synchronization.lib"
     cmd /c $clCmd
     if ($LASTEXITCODE -ne 0) { throw "MSVC compile/link failed" }
 

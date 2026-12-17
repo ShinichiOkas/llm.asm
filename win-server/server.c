@@ -3,6 +3,9 @@
  *
  * Links directly against unmodified shared/{math,matmul,tokenizer,transformer,pretok}.asm
  * (AVX2+FMA+F16C Q8_0 Qwen3-0.6B engine) via win_bridge.asm.
+ * Built with /DQWEN35 (build.ps1 -Arch qwen35) it serves the Qwen3.5 hybrid
+ * engine instead (.asmbin v3, e.g. Qwen3.5-0.8B: Gated DeltaNet + gated
+ * attention), with the Qwen3.5 chat template and XML tool calls.
  *
  * Features:
  *   - Zero external DLLs (only Windows built-in kernel32, ws2_32, synchronization)
@@ -41,6 +44,15 @@ typedef struct {
     float   *probs;
     uint64_t dim;
     uint64_t n_layers;
+    uint64_t sample_n;        /* argmax / sampling limit (Qwen3: vocab_size) */
+    uint64_t tok_im_start;    /* chat-template ids: Qwen3.5 from the v3 header, */
+    uint64_t tok_im_end;      /* Qwen3 from constants.inc                       */
+    uint64_t tok_think_start;
+    uint64_t tok_think_end;
+    uint64_t tok_user;
+    uint64_t tok_assistant;
+    uint64_t tok_nl;
+    uint64_t tok_nl2;
 } AsmCtxInfo;
 
 extern int64_t  asm_model_init(const void *base, uint64_t size, uint64_t max_seq);
@@ -61,6 +73,9 @@ extern void     asm_matmul_q8_0_range_any(const void *W, const float *x, float *
                                           uint64_t K, uint64_t r0, uint64_t r1);
 extern void     asm_gqa_attn_range(uint64_t layer_off, uint64_t pos,
                                    uint64_t scale_gqa_packed, uint64_t h0, uint64_t h1);
+#ifdef QWEN35
+extern void     asm_deltanet_heads_range(uint64_t h0, uint64_t h1);
+#endif
 
 /* --- Data symbols of shared/*.asm (read/written directly) --- */
 extern volatile uint64_t q8b_n;          /* matmul.asm: != 0 while a batched-prefill matmul runs */
@@ -102,7 +117,12 @@ static void    *g_map_view      = NULL;
 static void    *g_model_base    = NULL;
 static uint64_t g_model_size    = 0;
 static int      g_model_loaded  = 0;
+#ifdef QWEN35
+static char     g_model_name[128] = "Qwen3.5-0.8B";
+#else
 static char     g_model_name[128] = "Qwen3-0.6B";
+#endif
+static int      g_model_name_set = 0;  /* --model-name given */
 static AsmCtxInfo g_info;
 static CRITICAL_SECTION g_infer_lock;
 
@@ -118,6 +138,10 @@ static int      g_threads  = 16;
 static uint64_t g_ctx_len  = 2048;
 static int      g_use_pretok = 1;  /* Qwen regex pre-tokenizer before BPE (--no-pretok: off) */
 static int      g_prefill_bsz = 0; /* --prefill-batch: 0 = engine default (32), 1 = per token */
+static int      g_log_ids = 0;     /* --log-ids: print prompt / generated token ids */
+#ifdef QWEN35
+static void resolve_specials(void); /* added tokens of the vocabulary (after model_init) */
+#endif
 
 /* ============================================================================
  * Win32 memory callbacks for shared/transformer.asm
@@ -156,7 +180,8 @@ static const void * volatile g_job_W;
 static const void * volatile g_job_x;
 static void       * volatile g_job_out;
 static uint64_t     volatile g_job_M;
-static uint64_t     volatile g_job_K; /* 0 = GQA attention job */
+static uint64_t     volatile g_job_K; /* 0 = GQA attention job, JOB_DELTANET = DeltaNet heads */
+#define JOB_DELTANET (~(uint64_t)0)
 
 static DWORD WINAPI tp_worker_proc(LPVOID arg) {
     uint64_t tid = (uint64_t)(uintptr_t)arg;
@@ -192,6 +217,11 @@ static DWORD WINAPI tp_worker_proc(LPVOID arg) {
 
         if (r1 > r0) {
             uint64_t K = g_job_K;
+#ifdef QWEN35
+            if (K == JOB_DELTANET) {
+                asm_deltanet_heads_range(r0, r1);
+            } else
+#endif
             if (K != 0) {
                 asm_matmul_q8_0_range_any(g_job_W, (const float *)g_job_x, (float *)g_job_out, K, r0, r1);
             } else {
@@ -245,6 +275,11 @@ static void win_tp_shutdown(void) {
 
 static void tp_dispatch(const void *W, const void *x, void *out, uint64_t M, uint64_t K) {
     if (g_tp_n <= 1) {
+#ifdef QWEN35
+        if (K == JOB_DELTANET) {
+            asm_deltanet_heads_range(0, M);
+        } else
+#endif
         if (K != 0) {
             asm_matmul_q8_0_range_any(W, (const float *)x, (float *)out, K, 0, M);
         } else {
@@ -269,6 +304,11 @@ static void tp_dispatch(const void *W, const void *x, void *out, uint64_t M, uin
     uint64_t N = (uint64_t)g_tp_n;
     uint64_t r1 = (M + N - 1) / N;
     if (r1 > 0) {
+#ifdef QWEN35
+        if (K == JOB_DELTANET) {
+            asm_deltanet_heads_range(0, r1);
+        } else
+#endif
         if (K != 0) {
             asm_matmul_q8_0_range_any(W, (const float *)x, (float *)out, K, 0, r1);
         } else {
@@ -299,6 +339,13 @@ void win_tp_gqa_attn(uint64_t layer_off, uint64_t pos,
                 (void *)(uintptr_t)scale_gqa_packed,
                 n_heads, 0);
 }
+
+#ifdef QWEN35
+/* Gated DeltaNet value heads of one layer (job parameters in transformer.asm g_dn_job) */
+void win_tp_deltanet(uint64_t n_heads) {
+    tp_dispatch(NULL, NULL, NULL, n_heads, JOB_DELTANET);
+}
+#endif
 
 /* ============================================================================
  * Model loader: external .asmbin OR zero-copy self-EXE PE overlay
@@ -372,6 +419,13 @@ static int load_model_file(const char *explicit_path) {
     g_prefill_batch = (uint32_t)g_prefill_bsz;
 
     asm_ctx_get_info(&g_info);
+#ifdef QWEN35
+    resolve_specials();
+    if (!g_model_name_set) {
+        if (g_info.dim == 2048) strcpy(g_model_name, "Qwen3.5-2B");
+        else if (g_info.dim != 1024) strcpy(g_model_name, "Qwen3.5");
+    }
+#endif
     g_model_loaded = 1;
     g_kv_len = 0;
     return 1;
@@ -973,6 +1027,417 @@ static uint64_t append_bpe_cstr(const char *s, uint32_t *out, uint64_t n, uint64
     return append_bpe(s, s ? strlen(s) : 0, out, n, max_toks);
 }
 
+#ifdef QWEN35
+/* ============================================================================
+ * Qwen3.5 chat template (models/.../chat_template.jinja) and added tokens
+ *
+ * The prompt is rendered to text exactly like the Hugging Face template, then
+ * tokenized the way the HF tokenizer does it: the added tokens (<|im_start|>,
+ * <think>, <tool_call>, ...: the ids from the end-of-text token up to the
+ * argmax limit whose piece is "<...>") are matched first, the text between
+ * them goes through the regex pre-tokenizer + BPE.
+ * ============================================================================ */
+#define MAX_SPECIALS 64
+static uint32_t       g_sp_id[MAX_SPECIALS];
+static const uint8_t *g_sp_str[MAX_SPECIALS];
+static uint32_t       g_sp_len[MAX_SPECIALS];
+static int            g_n_sp = 0;
+
+static void resolve_specials(void) {
+    uint64_t lo = g_info.eos_1;
+    if (g_info.eos_2 < lo) lo = g_info.eos_2;
+    if (g_info.tok_im_start < lo) lo = g_info.tok_im_start;
+    g_n_sp = 0;
+    for (uint64_t id = lo; id < g_info.sample_n && g_n_sp < MAX_SPECIALS; id++) {
+        const uint8_t *p = NULL;
+        uint64_t n = 0;
+        if (!asm_tok_get_piece((uint32_t)id, &p, &n) || n < 3 || n > 64) continue;
+        if (p[0] != '<' || p[n - 1] != '>') continue;
+        g_sp_id[g_n_sp] = (uint32_t)id;
+        g_sp_str[g_n_sp] = p;
+        g_sp_len[g_n_sp] = (uint32_t)n;
+        g_n_sp++;
+    }
+}
+
+/* encode_text with the added tokens matched first (longest match). */
+static int64_t encode_text_sp(const uint8_t *s, size_t len, uint32_t *out, uint64_t room) {
+    uint64_t n = 0;
+    size_t seg = 0, i = 0;
+    while (i < len) {
+        int hit = -1;
+        if (s[i] == '<') {
+            uint32_t best = 0;
+            for (int k = 0; k < g_n_sp; k++) {
+                if (g_sp_len[k] > best && g_sp_len[k] <= len - i &&
+                    memcmp(s + i, g_sp_str[k], g_sp_len[k]) == 0) {
+                    hit = k;
+                    best = g_sp_len[k];
+                }
+            }
+        }
+        if (hit < 0) { i++; continue; }
+        if (i > seg) {
+            int64_t k = encode_text(s + seg, i - seg, out + n, room - n);
+            if (k < 0) return TOK_TOO_LONG;
+            n += (uint64_t)k;
+        }
+        if (n >= room) return TOK_TOO_LONG;
+        out[n++] = g_sp_id[hit];
+        i += g_sp_len[hit];
+        seg = i;
+    }
+    if (len > seg) {
+        int64_t k = encode_text(s + seg, len - seg, out + n, room - n);
+        if (k < 0) return TOK_TOO_LONG;
+        n += (uint64_t)k;
+    }
+    return (int64_t)n;
+}
+
+static int is_ws(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f' || c == '\v'; }
+
+/* jinja |trim (Python str.strip(), ASCII whitespace) */
+static void sb_append_trimmed(StrBuf *sb, const char *s, size_t n) {
+    while (n > 0 && is_ws(*s)) { s++; n--; }
+    while (n > 0 && is_ws(s[n - 1])) n--;
+    sb_append_mem(sb, s, n);
+}
+
+static int trimmed_empty(const char *s) {
+    if (!s) return 1;
+    while (*s) { if (!is_ws(*s)) return 0; s++; }
+    return 1;
+}
+
+/* strstr bounded to [s, s+n) */
+static const char *memstr(const char *s, size_t n, const char *needle) {
+    size_t m = strlen(needle);
+    if (m == 0 || m > n) return NULL;
+    for (size_t i = 0; i + m <= n; i++)
+        if (s[i] == needle[0] && memcmp(s + i, needle, m) == 0) return s + i;
+    return NULL;
+}
+
+/* Tool-call arguments (a JSON object) as <parameter=k>\nv\n</parameter>\n lines.
+   Strings go in unescaped, other values as their JSON text; true/false/null
+   become True/False/None like jinja's |string on the Python values. */
+static void render_args_q35(StrBuf *sb, const char *args) {
+    if (!args) return;
+    const char *p = args, *end = args + strlen(args);
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') return;
+    p++;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        StrBuf key; sb_init(&key, 32);
+        const char *q = parse_json_string(p, end, &key);
+        if (!q) { sb_free(&key); break; }
+        p = skip_ws(q, end);
+        if (p < end && *p == ':') p++;
+        p = skip_ws(p, end);
+        const char *ve = skip_json_value(p, end);
+        sb_append(sb, "<parameter=");
+        sb_append_mem(sb, key.data, key.len);
+        sb_append(sb, ">\n");
+        if (p < end && *p == '"') {
+            StrBuf v; sb_init(&v, 64);
+            if (parse_json_string(p, end, &v)) sb_append_mem(sb, v.data, v.len);
+            sb_free(&v);
+        } else if (ve - p == 4 && memcmp(p, "true", 4) == 0) {
+            sb_append(sb, "True");
+        } else if (ve - p == 5 && memcmp(p, "false", 5) == 0) {
+            sb_append(sb, "False");
+        } else if (ve - p == 4 && memcmp(p, "null", 4) == 0) {
+            sb_append(sb, "None");
+        } else {
+            sb_append_mem(sb, p, (size_t)(ve - p));
+        }
+        sb_append(sb, "\n</parameter>\n");
+        sb_free(&key);
+        p = ve;
+    }
+}
+
+static int is_tool_resp_wrapped(const char *c) {
+    StrBuf t; sb_init(&t, 64);
+    sb_append_trimmed(&t, c ? c : "", c ? strlen(c) : 0);
+    int r = t.len >= 31 && strncmp(t.data, "<tool_response>", 15) == 0 &&
+            strcmp(t.data + t.len - 16, "</tool_response>") == 0;
+    sb_free(&t);
+    return r;
+}
+
+static void render_chat_q35(const InferReq *req, StrBuf *sb) {
+    int has_first_sys = (req->n_msgs > 0 && strcmp(req->msgs[0].role, "system") == 0);
+    if (req->n_tools > 0) {
+        sb_append(sb, "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>");
+        for (int t = 0; t < req->n_tools; t++) {
+            sb_append(sb, "\n");
+            sb_append(sb, req->tools_raw[t]);
+        }
+        sb_append(sb, "\n</tools>");
+        sb_append(sb,
+            "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+            "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+            "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+            "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+            "</IMPORTANT>");
+        if (has_first_sys && !trimmed_empty(req->msgs[0].content)) {
+            sb_append(sb, "\n\n");
+            sb_append_trimmed(sb, req->msgs[0].content, strlen(req->msgs[0].content));
+        }
+        sb_append(sb, "<|im_end|>\n");
+    } else if (has_first_sys) {
+        sb_append(sb, "<|im_start|>system\n");
+        sb_append_trimmed(sb, req->msgs[0].content, strlen(req->msgs[0].content));
+        sb_append(sb, "<|im_end|>\n");
+    }
+
+    /* last real user query (not a <tool_response> wrapper) */
+    int last_query = req->n_msgs - 1;
+    for (int i = req->n_msgs - 1; i >= 0; i--) {
+        if (strcmp(req->msgs[i].role, "user") == 0 && !is_tool_resp_wrapped(req->msgs[i].content)) {
+            last_query = i;
+            break;
+        }
+    }
+
+    for (int i = 0; i < req->n_msgs; i++) {
+        const ChatMsg *m = &req->msgs[i];
+        const char *c = m->content ? m->content : "";
+        if (strcmp(m->role, "system") == 0) {
+            if (i == 0) continue;
+            sb_append(sb, "<|im_start|>system\n");   /* the template refuses this; be lenient */
+            sb_append_trimmed(sb, c, strlen(c));
+            sb_append(sb, "<|im_end|>\n");
+        } else if (strcmp(m->role, "assistant") == 0) {
+            StrBuf ct; sb_init(&ct, strlen(c) + 16);
+            sb_append_trimmed(&ct, c, strlen(c));
+            const char *body = ct.data;
+            size_t body_len = ct.len;
+            const char *rs = "";
+            size_t rs_len = 0;
+            const char *te = memstr(ct.data, ct.len, "</think>");
+            if (te) {
+                /* reasoning = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') */
+                const char *r0 = ct.data, *r1 = te;
+                while (r1 > r0 && r1[-1] == '\n') r1--;
+                for (const char *t = memstr(r0, (size_t)(r1 - r0), "<think>"); t;
+                     t = memstr(r0, (size_t)(r1 - r0), "<think>"))
+                    r0 = t + 7;
+                while (r0 < r1 && *r0 == '\n') r0++;
+                while (r0 < r1 && is_ws(*r0)) r0++;          /* reasoning|trim */
+                while (r1 > r0 && is_ws(r1[-1])) r1--;
+                rs = r0;
+                rs_len = (size_t)(r1 - r0);
+                /* content = content.split('</think>')[-1].lstrip('\n') */
+                const char *last = te;
+                for (const char *t = memstr(te + 8, ct.len - (size_t)(te + 8 - ct.data), "</think>"); t;
+                     t = memstr(t + 8, ct.len - (size_t)(t + 8 - ct.data), "</think>"))
+                    last = t;
+                body = last + 8;
+                while (*body == '\n') body++;
+                body_len = ct.len - (size_t)(body - ct.data);
+            }
+            if (i > last_query) {
+                sb_append(sb, "<|im_start|>assistant\n<think>\n");
+                sb_append_mem(sb, rs, rs_len);
+                sb_append(sb, "\n</think>\n\n");
+            } else {
+                sb_append(sb, "<|im_start|>assistant\n");
+            }
+            sb_append_mem(sb, body, body_len);
+            for (int tc = 0; tc < m->n_tool_calls; tc++) {
+                if (tc == 0) {
+                    StrBuf bt; sb_init(&bt, body_len + 1);
+                    sb_append_trimmed(&bt, body, body_len);
+                    sb_append(sb, bt.len ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=");
+                    sb_free(&bt);
+                } else {
+                    sb_append(sb, "\n<tool_call>\n<function=");
+                }
+                sb_append(sb, m->tool_calls[tc].name ? m->tool_calls[tc].name : "");
+                sb_append(sb, ">\n");
+                render_args_q35(sb, m->tool_calls[tc].arguments);
+                sb_append(sb, "</function>\n</tool_call>");
+            }
+            sb_append(sb, "<|im_end|>\n");
+            sb_free(&ct);
+        } else if (strcmp(m->role, "tool") == 0) {
+            if (i > 0 && strcmp(req->msgs[i - 1].role, "tool") != 0) sb_append(sb, "<|im_start|>user");
+            sb_append(sb, "\n<tool_response>\n");
+            sb_append_trimmed(sb, c, strlen(c));
+            sb_append(sb, "\n</tool_response>");
+            if (i + 1 == req->n_msgs || strcmp(req->msgs[i + 1].role, "tool") != 0) sb_append(sb, "<|im_end|>\n");
+        } else {
+            sb_append(sb, "<|im_start|>");
+            sb_append(sb, m->role[0] ? m->role : "user");
+            sb_append(sb, "\n");
+            sb_append_trimmed(sb, c, strlen(c));
+            sb_append(sb, "<|im_end|>\n");
+        }
+    }
+    sb_append(sb, req->think ? "<|im_start|>assistant\n<think>\n"
+                             : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+}
+
+/* Sets g_tok_overflow when the prompt does not fit in max_toks tokens. */
+static uint64_t build_prompt_tokens(const InferReq *req, int is_chat, uint32_t *out, uint64_t max_toks) {
+    g_tok_overflow = 0;
+    StrBuf text;
+    sb_init(&text, 1024);
+    if (is_chat) render_chat_q35(req, &text);
+    else sb_append(&text, req->prompt ? req->prompt : "");
+    int64_t k = encode_text_sp((const uint8_t *)text.data, text.len, out, max_toks);
+    sb_free(&text);
+    if (k < 0) { g_tok_overflow = 1; return 0; }
+    return (uint64_t)k;
+}
+
+/* "type" of parameter pname of tool fname in the request's tools (JSON text), or NULL. */
+static const char *json_member(const char *p, const char *end, const char *key) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') return NULL;
+    p++;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == '}') return NULL;
+        if (*p == ',') { p++; continue; }
+        StrBuf k; sb_init(&k, 32);
+        const char *q = parse_json_string(p, end, &k);
+        if (!q) { sb_free(&k); return NULL; }
+        p = skip_ws(q, end);
+        if (p < end && *p == ':') p++;
+        p = skip_ws(p, end);
+        int hit = strcmp(k.data, key) == 0;
+        sb_free(&k);
+        if (hit) return p;
+        p = skip_json_value(p, end);
+    }
+    return NULL;
+}
+
+static int param_is_string(const InferReq *req, const char *fname, const char *pname) {
+    for (int t = 0; t < req->n_tools; t++) {
+        const char *s = req->tools_raw[t], *end = s + strlen(s);
+        const char *fn = json_member(s, end, "function");
+        if (!fn) fn = s;
+        const char *nm = json_member(fn, end, "name");
+        if (!nm || *nm != '"') continue;
+        StrBuf v; sb_init(&v, 32);
+        parse_json_string(nm, end, &v);
+        int same = strcmp(v.data, fname) == 0;
+        sb_free(&v);
+        if (!same) continue;
+        const char *pr = json_member(fn, end, "parameters");
+        const char *props = pr ? json_member(pr, end, "properties") : NULL;
+        const char *pp = props ? json_member(props, end, pname) : NULL;
+        const char *ty = pp ? json_member(pp, end, "type") : NULL;
+        if (!ty || *ty != '"') return -1;
+        StrBuf tv; sb_init(&tv, 16);
+        parse_json_string(ty, end, &tv);
+        int r = strcmp(tv.data, "string") == 0;
+        sb_free(&tv);
+        return r;
+    }
+    return -1;
+}
+
+/* A whole JSON value (number, true/false/null, object, array, string)? */
+static int is_json_value(const char *s, size_t n) {
+    const char *end = s + n;
+    s = skip_ws(s, end);
+    if (s >= end) return 0;
+    const char *e = skip_json_value(s, end);
+    if (skip_ws(e, end) != end || e <= s) return 0;
+    size_t L = (size_t)(e - s);
+    switch (*s) {
+    case 't': return L == 4 && memcmp(s, "true", 4) == 0;
+    case 'f': return L == 5 && memcmp(s, "false", 5) == 0;
+    case 'n': return L == 4 && memcmp(s, "null", 4) == 0;
+    case '"': return L >= 2 && e[-1] == '"';
+    case '{': return e[-1] == '}';
+    case '[': return e[-1] == ']';
+    default:
+        if (*s == '-' || (*s >= '0' && *s <= '9')) {
+            char buf[64];
+            char *x = NULL;
+            if (L >= sizeof(buf)) return 0;
+            memcpy(buf, s, L);
+            buf[L] = '\0';
+            strtod(buf, &x);
+            return x && *x == '\0';
+        }
+        return 0;
+    }
+}
+
+/* <function=NAME>\n<parameter=K>\nV\n</parameter>\n...</function> -> name + JSON arguments */
+static void parse_xml_call_q35(const InferReq *req, const char *p, const char *end, ToolCallSpec *tc) {
+    const char *f = memstr(p, (size_t)(end - p), "<function=");
+    if (!f) return;
+    f += 10;
+    const char *fe = memchr(f, '>', (size_t)(end - f));
+    if (!fe) return;
+    const char *ns = f, *ne = fe;
+    while (ns < ne && is_ws(*ns)) ns++;
+    while (ne > ns && is_ws(ne[-1])) ne--;
+    tc->name = dup_slice(ns, (size_t)(ne - ns));
+    const char *fclose = memstr(fe, (size_t)(end - fe), "</function>");
+    const char *body_end = fclose ? fclose : end;
+    StrBuf args; sb_init(&args, 128);
+    sb_append(&args, "{");
+    int first = 1;
+    const char *q = fe + 1;
+    for (;;) {
+        const char *ps = memstr(q, (size_t)(body_end - q), "<parameter=");
+        if (!ps) break;
+        ps += 11;
+        const char *pe = memchr(ps, '>', (size_t)(body_end - ps));
+        if (!pe) break;
+        const char *vs = pe + 1;
+        const char *vclose = memstr(vs, (size_t)(body_end - vs), "</parameter>");
+        const char *ve = vclose ? vclose : body_end;
+        const char *next_p = memstr(vs, (size_t)(ve - vs), "<parameter=");   /* missing close tag */
+        if (next_p) ve = next_p;
+        if (vs < ve && *vs == '\n') vs++;
+        if (ve > vs && ve[-1] == '\n') ve--;
+        StrBuf pname; sb_init(&pname, 32);
+        sb_append_trimmed(&pname, ps, (size_t)(pe - ps));
+        if (!first) sb_append(&args, ", ");
+        first = 0;
+        sb_append(&args, "\"");
+        sb_append_json_escaped(&args, (const uint8_t *)pname.data, pname.len);
+        sb_append(&args, "\": ");
+        int str = param_is_string(req, tc->name, pname.data);
+        size_t vl = (size_t)(ve - vs);
+        if (str != 1 && is_json_value(vs, vl)) {
+            sb_append_mem(&args, vs, vl);
+        } else if (str != 1 && vl == 4 && memcmp(vs, "True", 4) == 0) {
+            sb_append(&args, "true");                 /* the template renders Python's str() */
+        } else if (str != 1 && vl == 5 && memcmp(vs, "False", 5) == 0) {
+            sb_append(&args, "false");
+        } else if (str != 1 && vl == 4 && memcmp(vs, "None", 4) == 0) {
+            sb_append(&args, "null");
+        } else {
+            sb_append(&args, "\"");
+            sb_append_json_escaped(&args, (const uint8_t *)vs, (size_t)(ve - vs));
+            sb_append(&args, "\"");
+        }
+        sb_free(&pname);
+        q = vclose ? vclose + 12 : ve;
+    }
+    sb_append(&args, "}");
+    tc->arguments = args.data;
+}
+#else
 /* Sets g_tok_overflow when the prompt does not fit in max_toks tokens. */
 static uint64_t build_prompt_tokens(const InferReq *req, int is_chat, uint32_t *out, uint64_t max_toks) {
     uint64_t n = 0;
@@ -1113,6 +1578,8 @@ static uint64_t build_prompt_tokens(const InferReq *req, int is_chat, uint32_t *
     return n;
 }
 
+#endif /* QWEN35 */
+
 static double now_ms(void) {
     static LARGE_INTEGER freq = {0};
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
@@ -1147,7 +1614,7 @@ static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
         return;
     }
     if (n_prompt == 0) {
-        prompt_toks[0] = TOK_NL;
+        prompt_toks[0] = (uint32_t)g_info.tok_nl;
         n_prompt = 1;
     }
 
@@ -1171,6 +1638,18 @@ static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
     uint64_t min_len = (n_prompt - 1 < g_kv_len) ? (n_prompt - 1) : g_kv_len;
     while (reuse < min_len && g_kv_tokens[reuse] == prompt_toks[reuse]) {
         reuse++;
+    }
+#ifdef QWEN35
+    /* The Gated DeltaNet state (S + conv history) is one running summary of
+       every token fed so far; it cannot be rewound to a shorter prefix. Resume
+       only when the whole previous sequence is a prefix of this prompt, else
+       start over at pos 0 (transformer_forward clears the state there). */
+    if (reuse != g_kv_len) reuse = 0;
+#endif
+    if (g_log_ids) {
+        printf("[ids] prompt(%llu):", (unsigned long long)n_prompt);
+        for (uint64_t i = 0; i < n_prompt; i++) printf("%s%u", i ? "," : "", prompt_toks[i]);
+        printf("\n");
     }
 
     /* Batched prefill of the new suffix (transformer_prefill: chunks of
@@ -1200,10 +1679,14 @@ static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
     for (int step = 0; step < max_gen; step++) {
         uint64_t next_tok;
         if (req->temperature <= 0.0f) {
-            next_tok = asm_argmax_f32(g_info.logits, g_info.vocab_size);
+            next_tok = asm_argmax_f32(g_info.logits, g_info.sample_n);
         } else {
-            next_tok = asm_sample_top_p(g_info.logits, g_info.probs, g_info.vocab_size,
+            next_tok = asm_sample_top_p(g_info.logits, g_info.probs, g_info.sample_n,
                                         req->temperature, req->top_p, &rng, req->top_k);
+        }
+        if (g_log_ids) {
+            if (step == 0) printf("[ids] gen:");
+            printf("%s%llu", step ? "," : "", (unsigned long long)next_tok);
         }
 
         if (next_tok == g_info.eos_1 || next_tok == g_info.eos_2) {
@@ -1286,6 +1769,7 @@ static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
 
     double t_dec = now_ms() - t_dec0;
     double tok_s = (t_dec > 0.0) ? ((double)n_gen * 1000.0 / t_dec) : 0.0;
+    if (g_log_ids) printf("\n");
     printf("[infer] prompt=%llu (cached=%llu) gen=%d prefill=%.1fms decode=%.1fms (%.1f tok/s)\n",
            (unsigned long long)n_prompt, (unsigned long long)reuse, n_gen, t_prefill, t_dec, tok_s);
     fflush(stdout);
@@ -1361,7 +1845,11 @@ static void handle_inference(SOCKET sock, const InferReq *req, int is_chat) {
                 if (n_parsed < 32) {
                     ToolCallSpec tc;
                     memset(&tc, 0, sizeof(tc));
+#ifdef QWEN35
+                    parse_xml_call_q35(req, inner, inner_end, &tc);
+#else
                     parse_fn_object(inner, inner_end, &tc);
+#endif
                     if (tc.name) {
                         if (!tc.arguments) tc.arguments = dup_slice("{}", 2);
                         parsed_calls[n_parsed++] = tc;
@@ -1465,19 +1953,19 @@ static const char INDEX_HTML[] =
 "<footer><div class='bar'><textarea id='in' placeholder='Message (Enter to send, Shift+Enter newline)'></textarea>"
 "<button id='btn' onclick='go()'>Send</button></div></footer><script>"
 "const log=document.getElementById('log'),inp=document.getElementById('in'),btn=document.getElementById('btn'),st=document.getElementById('st');"
-"let msgs=[];fetch('/health').then(r=>r.json()).then(d=>{st.textContent=d.model+(d.model_loaded?' | '+d.threads+'T | ctx='+d.ctx:' | NO MODEL');});"
+"let msgs=[],mdl='';fetch('/health').then(r=>r.json()).then(d=>{mdl=d.model;st.textContent=d.model+(d.model_loaded?' | '+d.threads+'T | ctx='+d.ctx:' | NO MODEL');});"
 "function add(r,t){const d=document.createElement('div');d.className='msg '+r;d.textContent=t;log.appendChild(d);log.scrollTop=log.scrollHeight;return d;}"
 "function clr(){msgs=[];log.innerHTML='';}"
 "inp.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();go();}});"
 "async function go(){const t=inp.value.trim();if(!t||btn.disabled)return;inp.value='';msgs.push({role:'user',content:t});add('user',t);"
 "const el=add('assistant','');btn.disabled=true;let acc='';try{const r=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},"
-"body:JSON.stringify({model:'Qwen3-0.6B',messages:msgs,max_tokens:512,temperature:0,stream:true,think:document.getElementById('tk').checked})});"
+"body:JSON.stringify({model:mdl,messages:msgs,max_tokens:512,temperature:0,stream:true,think:document.getElementById('tk').checked})});"
 "if(!r.ok){el.textContent='Error '+r.status+': '+await r.text();return;}"
 "const rd=r.body.getReader(),dec=new TextDecoder();let buf='';"
 "while(true){const{value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});"
 "const lines=buf.split('\\n');buf=lines.pop();for(const ln of lines){if(!ln.startsWith('data: '))continue;const s=ln.slice(6).trim();"
 "if(s==='[DONE]')break;try{const j=JSON.parse(s);const c=j.choices?.[0]?.delta?.content;if(c){acc+=c;el.textContent=acc;log.scrollTop=log.scrollHeight;}"
-"if(j.timings)st.textContent='Qwen3-0.6B | '+j.timings.tok_per_sec+' tok/s | prefill '+j.timings.prefill_ms+'ms';}catch{}}}"
+"if(j.timings)st.textContent=mdl+' | '+j.timings.tok_per_sec+' tok/s | prefill '+j.timings.prefill_ms+'ms';}catch{}}}"
 "msgs.push({role:'assistant',content:acc});}catch(e){el.textContent='Error: '+e;}finally{btn.disabled=false;inp.focus();}}"
 "</script></body></html>";
 
@@ -1590,11 +2078,12 @@ static void print_usage(const char *argv0) {
            "  --port <port>    Listen port  (default: 8080)\n"
            "  -t <threads>     Worker threads (default: 16)\n"
            "  -c <ctx>         KV-cache context length (default: 2048)\n"
-           "  --model-name <n> Model ID reported by /v1/models (default: Qwen3-0.6B)\n"
+           "  --model-name <n> Model ID reported by /v1/models (default: %s)\n"
            "  --prefill-batch <n>  Prompt tokens per batched prefill pass\n"
            "                   (default 0 = engine max 32, 1 = per token)\n"
            "  --no-pretok      Skip the Qwen regex pre-tokenizer before BPE\n"
-           "  -h, --help       Show this help\n", argv0);
+           "  --log-ids        Print the prompt and generated token ids of each request\n"
+           "  -h, --help       Show this help\n", argv0, g_model_name);
 }
 
 int main(int argc, char **argv) {
@@ -1621,12 +2110,15 @@ int main(int argc, char **argv) {
             g_ctx_len = (uint64_t)_strtoui64(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--model-name") == 0 && i + 1 < argc) {
             strncpy(g_model_name, argv[++i], sizeof(g_model_name) - 1);
+            g_model_name_set = 1;
         } else if (strcmp(argv[i], "--prefill-batch") == 0 && i + 1 < argc) {
             g_prefill_bsz = atoi(argv[++i]);
             if (g_prefill_bsz < 0) g_prefill_bsz = 0;
             if (g_prefill_bsz > 32) g_prefill_bsz = 32;   /* PREFILL_BATCH_MAX */
         } else if (strcmp(argv[i], "--no-pretok") == 0) {
             g_use_pretok = 0;
+        } else if (strcmp(argv[i], "--log-ids") == 0) {
+            g_log_ids = 1;
         }
     }
 
@@ -1642,11 +2134,20 @@ int main(int argc, char **argv) {
 
     if (g_model_loaded) {
         win_tp_init(g_threads);
+#ifdef QWEN35
+        /* recurrent DeltaNet layers: the engine prefills one token at a time */
+        printf("[llm-serv] Model loaded in %.1f ms: %s (%.2f MiB, %lluL, dim=%llu, ctx=%llu, %dT, prefill=per-token, pretok=%s, added-tokens=%d)\n",
+               now_ms() - t0, g_model_name, (double)g_model_size / (1024.0 * 1024.0),
+               (unsigned long long)g_info.n_layers, (unsigned long long)g_info.dim,
+               (unsigned long long)g_info.max_seq, g_tp_n,
+               g_use_pretok ? "on" : "off", g_n_sp);
+#else
         printf("[llm-serv] Model loaded in %.1f ms: %s (%.2f MiB, %lluL, dim=%llu, ctx=%llu, %dT, prefill-batch=%d, pretok=%s)\n",
                now_ms() - t0, g_model_name, (double)g_model_size / (1024.0 * 1024.0),
                (unsigned long long)g_info.n_layers, (unsigned long long)g_info.dim,
                (unsigned long long)g_info.max_seq, g_tp_n,
                g_prefill_bsz ? g_prefill_bsz : 32, g_use_pretok ? "on" : "off");
+#endif
     } else {
         printf("[llm-serv] Started in UI-only mode (no embedded model; pass -m <model.asmbin>)\n");
     }

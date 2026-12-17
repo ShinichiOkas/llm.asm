@@ -6,6 +6,10 @@
 ; native Windows x64 PE executable with zero runtime overhead.
 ; Assemble this file with the same defines: constants.inc picks the g_ctx
 ; layout from them.
+; -DQWEN35=1 (build.ps1 -Arch qwen35): the Qwen3.5 hybrid engine (.asmbin v3,
+; Gated DeltaNet + gated attention). It adds the tp_deltanet callback (the
+; bare-metal build runs the DeltaNet heads through the thread pool) and the
+; header-driven chat-template token ids in asm_ctx_get_info.
 ; ============================================================================
 
 bits 64
@@ -28,12 +32,18 @@ extern sample_top_p
 extern quantize_x_q8_0
 extern matmul_q8_0_range_any
 extern gqa_attn_range
+%ifdef QWEN35
+extern deltanet_heads_range
+%endif
 
 ; --- Symbols from server.c (Win64 x64 ABI) ---
 extern win_alloc_anon
 extern win_free_anon
 extern win_tp_matmul_q8_0
 extern win_tp_gqa_attn
+%ifdef QWEN35
+extern win_tp_deltanet
+%endif
 
 ; --- Exports for server.c (Win64 x64 ABI) ---
 global asm_model_init
@@ -51,6 +61,9 @@ global asm_sample_top_p
 global asm_quantize_x_q8_0
 global asm_matmul_q8_0_range_any
 global asm_gqa_attn_range
+%ifdef QWEN35
+global asm_deltanet_heads_range
+%endif
 
 ; --- Exports for shared/*.asm (System V AMD64 ABI) ---
 global sys_mmap_anon
@@ -59,6 +72,9 @@ global sys_write_all
 global str_len
 global tp_matmul_q8_0
 global tp_gqa_attn
+%ifdef QWEN35
+global tp_deltanet
+%endif
 
 ; ----------------------------------------------------------------------------
 ; Macros for Win64 -> SysV calls
@@ -209,12 +225,20 @@ asm_tok_get_piece:
 ;   float   *probs;       // 40
 ;   uint64_t dim;         // 48
 ;   uint64_t n_layers;    // 56
+;   uint64_t sample_n;    // 64  argmax / sampling limit (Qwen3: vocab_size)
+;   uint64_t tok_im_start, tok_im_end, tok_think_start, tok_think_end,
+;            tok_user, tok_assistant, tok_nl, tok_nl2;   // 72..128
+;            (Qwen3.5: from the .asmbin v3 header; Qwen3: constants.inc)
 ; };
 ; void asm_ctx_get_info(AsmCtxInfo *out)
 asm_ctx_get_info:
     lea     rax, [rel g_ctx]
     mov     rdx, [rax + CTX_VOCAB_SIZE]
     mov     [rcx + 0], rdx
+%ifdef QWEN35
+    mov     rdx, [rax + CTX_SAMPLE_N]
+%endif
+    mov     [rcx + 64], rdx
     mov     rdx, [rax + CTX_MAX_SEQ]
     mov     [rcx + 8], rdx
     mov     rdx, [rax + CTX_EOS_1]
@@ -229,6 +253,35 @@ asm_ctx_get_info:
     mov     [rcx + 48], rdx
     mov     rdx, [rax + CTX_N_LAYERS]
     mov     [rcx + 56], rdx
+%ifdef QWEN35
+%define CTX_INFO_TOK(slot) mov rdx, [rax + slot]
+%else
+%define CTX_INFO_TOK(slot) mov edx, slot
+%define CTX_TOK_IM_START    TOK_IM_START
+%define CTX_TOK_IM_END      TOK_IM_END
+%define CTX_TOK_THINK_START TOK_THINK_START
+%define CTX_TOK_THINK_END   TOK_THINK_END
+%define CTX_TOK_USER        TOK_USER
+%define CTX_TOK_ASSISTANT   TOK_ASSISTANT
+%define CTX_TOK_NL          TOK_NL
+%define CTX_TOK_NL2         TOK_NL2
+%endif
+    CTX_INFO_TOK(CTX_TOK_IM_START)
+    mov     [rcx + 72], rdx
+    CTX_INFO_TOK(CTX_TOK_IM_END)
+    mov     [rcx + 80], rdx
+    CTX_INFO_TOK(CTX_TOK_THINK_START)
+    mov     [rcx + 88], rdx
+    CTX_INFO_TOK(CTX_TOK_THINK_END)
+    mov     [rcx + 96], rdx
+    CTX_INFO_TOK(CTX_TOK_USER)
+    mov     [rcx + 104], rdx
+    CTX_INFO_TOK(CTX_TOK_ASSISTANT)
+    mov     [rcx + 112], rdx
+    CTX_INFO_TOK(CTX_TOK_NL)
+    mov     [rcx + 120], rdx
+    CTX_INFO_TOK(CTX_TOK_NL2)
+    mov     [rcx + 128], rdx
     ret
 
 ; uint64_t asm_argmax_f32(const float *arr, uint64_t n)
@@ -290,6 +343,18 @@ asm_gqa_attn_range:
     call    gqa_attn_range
     LEAVE_SYSV
 
+%ifdef QWEN35
+; void asm_deltanet_heads_range(uint64_t h0, uint64_t h1)
+; Thread-pool entry for the Gated DeltaNet value heads [h0, h1) of the
+; current layer (job parameters in transformer.asm g_dn_job).
+asm_deltanet_heads_range:
+    ENTER_SYSV
+    mov     rdi, rcx                    ; h0
+    mov     rsi, rdx                    ; h1
+    call    deltanet_heads_range
+    LEAVE_SYSV
+%endif
+
 ; ============================================================================
 ; SysV -> Win64 callbacks (called from shared/transformer.asm & tokenizer.asm)
 ; At entry: rsp % 16 == 8. sub rsp, 56 -> rsp % 16 == 0, 32B shadow + 16B args.
@@ -339,6 +404,17 @@ tp_gqa_attn:
     call    win_tp_gqa_attn
     add     rsp, 40
     ret
+
+%ifdef QWEN35
+; void tp_deltanet(uint64_t n_heads)   (02-baremetal-os/smp.asm has the bare-metal one)
+tp_deltanet:
+    sub     rsp, 40
+    mov     rcx, rdi                    ; n_heads
+    vzeroupper
+    call    win_tp_deltanet
+    add     rsp, 40
+    ret
+%endif
 
 ; Unused at runtime by server, kept to satisfy tokenizer.asm extern symbols
 sys_write_all:
