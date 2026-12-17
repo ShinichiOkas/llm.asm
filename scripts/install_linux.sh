@@ -6,12 +6,12 @@
 #   1. apt packages: installs only the ones that are missing (sudo)
 #   2. Qwen3-0.6B Q8_0 GGUF from Hugging Face (pinned revision, SHA-256 verified)
 #   3. .asmbin export with this repo's scripts/export_gguf_qwen3.py
-#   4. make inference os (SSE2=1 baseline build on CPUs without AVX2)
+#   4. make inference os + the OpenAI-compatible HTTP server (SSE2=1 without AVX2)
 #
 # usage: scripts/install_linux.sh
 # Every step is skipped when its result is already there, so reruns are cheap.
-# Then: scripts/run_os.sh  (bare-metal OS in QEMU)
-#       ./build/asm-llm -m models/qwen3-0.6b-q8_0.asmbin --chat  (Linux CPU)
+# Then: ./run_cpu.sh        (OpenAI-compatible server on this CPU)
+#       scripts/run_os.sh   (in the bare-metal OS under QEMU)
 # ============================================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -74,7 +74,10 @@ if ! grep -qw avx2 /proc/cpuinfo; then
   log "build: no AVX2 on this CPU, using the SSE2 baseline build"
   isa=(SSE2=1)
 fi
-log "build: make inference os"
+log "build: make inference os, HTTP server"
 make -j"$(nproc)" "${isa[@]}" inference os
+make -C 00-engine/runtime/http-server
 
-log "done. Run the bare-metal OS with: scripts/run_os.sh"
+log "done. Start Qwen3-0.6B with one of:"
+echo "  ./run_cpu.sh         # OpenAI-compatible server on this CPU (http://127.0.0.1:8080/v1)"
+echo "  scripts/run_os.sh    # in the bare-metal OS under QEMU (quit: Ctrl-A then X)"

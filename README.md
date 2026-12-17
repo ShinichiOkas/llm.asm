@@ -139,6 +139,28 @@ flowchart LR
 
 ## Quick Start
 
+### 0. No GPU? Run Qwen3-0.6B on Any x86-64 Linux PC (CPU)
+
+```bash
+./run_cpu.sh    # OpenAI-compatible server at http://127.0.0.1:8080/v1, model "qwen3-0.6b"
+```
+
+The first run installs what is missing (apt packages with sudo, the ~610 MB Qwen3-0.6B Q8_0 GGUF, `.asmbin` export, build) through `scripts/install_linux.sh`. Then point any OpenAI client at the server:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-0.6b","messages":[{"role":"user","content":"What is 17 * 23?"}]}'
+```
+
+`/v1/chat/completions` (with `stream`), `/v1/completions` and `/v1/models` are served by `00-engine/runtime/http-server` (`asm-llm-server`); `01-qwen3-inference/openai_adapter.py` runs the CPU engine `build/asm-llm` for each request. Options: `--host 0.0.0.0` (whole LAN), `--port N`, `-t N` (threads), `--chat` (chat in the terminal instead of serving).
+
+The same model in the bare-metal OS under QEMU (KVM when `/dev/kvm` is usable):
+
+```bash
+scripts/run_os.sh                        # interactive chat, quit QEMU with Ctrl-A then X
+scripts/run_os.sh -p "What is 17 * 23?"  # one prompt, then power off
+```
+
 ### 1. Build the Zero-Linux Bare-Metal AI OS (UEFI ISO for RTX 30xx / Ampere)
 
 ```bash

@@ -113,6 +113,7 @@ _start:
     mov     dword [rel opt_chat], 0
     mov     dword [rel opt_has_prompt], 0
     mov     dword [rel opt_print_toks], 0
+    mov     dword [rel opt_tokenize], 0
     mov     qword [rel g_chat_pos], 0
     mov     qword [rel opt_tokens_csv], 0
     mov     qword [rel opt_dump_logits], 0
@@ -309,8 +310,18 @@ _start:
     lea     rsi, [rel flg_ptoks]
     call    str_eq
     test    eax, eax
+    jz      .chk_tokenize
+    mov     dword [rel opt_print_toks], 1
+    jmp     .arg_next
+
+.chk_tokenize:
+    mov     rdi, r14
+    lea     rsi, [rel flg_tokenize]
+    call    str_eq
+    test    eax, eax
     jz      .chk_chat
     mov     dword [rel opt_print_toks], 1
+    mov     dword [rel opt_tokenize], 1
     jmp     .arg_next
 
 .chk_chat:
@@ -739,6 +750,11 @@ run_tokens:
     mov     rdi, [rbp + CTX_BUF_PROMPT]
     mov     rsi, r12
     call    write_tok_csv_stderr
+    ; --tokenize: the prompt token IDs are all that was asked for, skip the model
+    cmp     dword [rel opt_tokenize], 0
+    je      .do_prefill
+    xor     edi, edi
+    call    sys_exit_group
 
     ; ========================================================================
     ; PREFILL PHASE
@@ -1168,6 +1184,7 @@ flg_seed:       db "--seed", 0
 flg_dump:       db "--dump-logits", 0
 flg_dump_all:   db "--dump-all-logits", 0
 flg_ptoks:      db "--print-tokens", 0
+flg_tokenize:   db "--tokenize", 0
 flg_chat:       db "--chat", 0
 flg_pretok:     db "--pretok", 0
 flg_nobatch:    db "--no-batch", 0
@@ -1245,6 +1262,7 @@ msg_usage:
     db "  --dump-logits <path> Dump float32 prefill logits to file", 10
     db "  --dump-all-logits <path> Dump float32 logits of every prompt position", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
+    db "  --tokenize           Print the prompt token IDs to stderr and exit (no inference)", 10
     db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
     db "  --no-batch           Prefill token by token (default: batches of 32)", 10
     db "  -h, --help           Show this help", 10, 0
@@ -1270,6 +1288,7 @@ opt_raw:          resd 1
 opt_chat:         resd 1
 opt_has_prompt:   resd 1
 opt_print_toks:   resd 1
+opt_tokenize:     resd 1
 tm_prefill_start: resq 1
 tm_prefill_end:   resq 1
 tm_decode_start:  resq 1
